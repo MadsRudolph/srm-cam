@@ -13,6 +13,12 @@ def test_trace_defaults_match_srm20():
     assert j.plunge_feed == 1.0
 
 
+def test_the_cut_out_runs_under_the_speed_that_broke_a_bit():
+    j = CutoutJob()
+    assert j.xy_feed == 6.0                    # was 10: a bit broke on an outline
+    assert (j.cut_depth, j.total_depth) == (1.0, 2.0)
+
+
 # -- V-bit geometry --------------------------------------------------------
 
 def test_flat_tool_is_the_default():

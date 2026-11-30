@@ -104,7 +104,11 @@ class CutoutJob:
     total_depth: float = 2.0     # through a 1.6 mm board with room to spare
     tabs: int = 4
     tab_width: float = 1.5       # mm
-    xy_feed: float = 10.0        # mm/s: margin under the 12 that was tested
+    xy_feed: float = 6.0         # mm/s. The ladder's straight 10 mm slots were
+                                 # clean to 12 and the default was 10, until a
+                                 # student's bit broke on a real cut-out
+                                 # (Nov 2026): a whole outline has corners, tab
+                                 # re-entries and a bit that is no longer new.
     plunge_feed: float = 5.0
     travel_z: float = 2.0
 

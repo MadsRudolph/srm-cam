@@ -30,7 +30,7 @@ BUILTIN_PRESETS = {
         "drill":  {"bit_diameter": 0.8, "cut_depth": 2.5, "total_depth": 2.0,
                    "xy_feed": 4.0, "plunge_feed": 15.0, "travel_z": 2.0},
         "cutout": {"bit_diameter": 0.8, "cut_depth": 1.0, "total_depth": 2.0,
-                   "tabs": 4, "tab_width": 1.5, "xy_feed": 10.0,
+                   "tabs": 4, "tab_width": 1.5, "xy_feed": 6.0,
                    "plunge_feed": 5.0, "travel_z": 2.0},
     },
     # The fine profile: one 0.8 mm ball mill for the whole job. At 0.08 mm deep it

@@ -41,6 +41,9 @@ def test_srm20_preset_depths_and_feeds():
     assert p["trace"]["xy_feed"] == 4.0
     assert p["drill"]["total_depth"] == 2.0    # 1.9 left holes not quite through
     assert p["cutout"]["total_depth"] == 2.0
+    # 10 mm/s broke a student's bit on a real outline (Nov 2026).
+    assert p["cutout"]["xy_feed"] == 6.0
+    assert p["cutout"]["cut_depth"] == 1.0     # still two passes
 
 
 def test_apply_preset_sets_jobs():
