@@ -612,14 +612,16 @@ def test_laser_dialog_traces_strategies_and_job_switcher(qt_app, monkeypatch):
         assert d.job_switch.current() == "traces"
         d.x.setValue(45.0)
         d.y.setValue(55.0)
-        n_concentric = len(d.art.apertures)
+        def cleared():
+            return sum(p.area for p in d.art.apertures)
+        a_concentric = cleared()
 
-        # Switch strategy to rubout -> polygon count changes live
+        # Switch strategy to rubout -> what is cleared changes live
         idx_rub = d.strategy.findData("rubout")
         d.strategy.setCurrentIndex(idx_rub)
         assert d.recipe().strategy == "rubout"
         assert d.offsets_field.isHidden()
-        assert len(d.art.apertures) != n_concentric
+        assert cleared() > a_concentric + 1.0
 
         # Switch back to concentric and change isolation offsets & drill spotting
         idx_con = d.strategy.findData("concentric")
@@ -775,3 +777,99 @@ def test_curtain_vectors_never_emit_a_stationary_cutting_move():
             cuts += 1
         previous = position
     assert cuts > 1000
+
+
+# ------------------------------------------------- the sturdy traces preset
+class _Cfg(dict):
+    """QSettings, as far as choosing a preset goes."""
+    def value(self, key, default=None):
+        return self.get(key, default)
+
+    def setValue(self, key, value):
+        self[key] = value
+
+
+def test_the_sturdy_preset_is_the_default_and_the_proven_one_is_kept():
+    from gerber2rml.gui2 import stencil_laser as sl
+    assert next(iter(sl.TRACES_PRESETS)) == sl.STURDY_PRESET
+    sturdy, proven = (sl.TRACES_PRESETS[n]
+                      for n in (sl.STURDY_PRESET, sl.PROVEN_PRESET))
+    # The proven recipe as it was run on 16 Nov 2026.
+    assert (proven.power, proven.speed, proven.passes, proven.offsets) == \
+        (100.0, 1000.0, 20, 6)
+    assert proven.isolation_mm == pytest.approx(0.22, abs=0.005)
+    # The same beam, more of it, and a gap twice as wide.
+    assert (sturdy.power, sturdy.speed, sturdy.frequency) == \
+        (proven.power, proven.speed, proven.frequency)
+    assert sturdy.passes == 30 and sturdy.offsets == 12
+    assert sturdy.isolation_mm == pytest.approx(0.43, abs=0.005)
+    assert sturdy.edge_passes == proven.edge_passes == xtool.EDGE_PASSES
+
+
+def test_a_seat_on_the_old_default_moves_to_the_new_one_once():
+    from gerber2rml.gui2 import stencil_laser as sl
+    for before in ({}, {"preset_traces": sl.PROVEN_PRESET}):
+        cfg = _Cfg(before)
+        assert sl.traces_preset_choice(cfg) == sl.STURDY_PRESET
+        # Picked again afterwards, the proven one stays picked.
+        cfg.setValue("preset_traces", sl.PROVEN_PRESET)
+        assert sl.traces_preset_choice(cfg) == sl.PROVEN_PRESET
+    # A preset somebody saved and chose is theirs.
+    cfg = _Cfg({"preset_traces": "Mine"})
+    assert sl.traces_preset_choice(cfg) == "Mine"
+
+
+def test_the_rules_gap_is_covered_by_either_preset():
+    """KiCad's laser rules draw 0.40 mm gaps. The rings from the two sides
+    must meet in the middle, at 6 rings and at 12, with no strip between
+    them that no pass goes over (as 0.25 mm had, 0.03 mm wide)."""
+    from shapely.geometry import LineString, box
+    from shapely.ops import unary_union
+    gap = 0.4
+    art = xtool.LaserArt(
+        kind="traces", outline=box(0, 0, 30, 20), apertures=[], mirrored=False,
+        copper=unary_union([box(5, 5, 25, 8), box(5, 8 + gap, 25, 11 + gap)]))
+    _, h = art.size
+    between = box(8, h - (8 + gap), 22, h - 8)
+    for rings in (6, 12):
+        r = xtool.TracesRecipe(offsets=rings, spot_drills=False)
+        groups, _o = xtool.traces_rings(art, (0, 0), r)
+        swept = unary_union([LineString(rg).buffer(r.kerf / 2)
+                             for grp in groups for rg in grp])
+        assert between.difference(swept).area < 1e-3 * between.area, rings
+
+
+def test_the_page_says_what_each_fr4_preset_costs(qt_app, monkeypatch):
+    """Nobody is on the sturdy preset without being told it is slower and
+    that the proven one is still there, nor on the proven one without being
+    told it has left shorts."""
+    monkeypatch.setenv("SRM_CAM_MODE", "pro")
+    from PySide6.QtCore import QSettings
+    from gerber2rml.gui2 import stencil_laser as sl
+    from gerber2rml.gui2.window import MainWindow
+    monkeypatch.setattr(sl, "_SETTINGS", ("SRM-CAM-tests", "preset-notes"))
+    QSettings(*sl._SETTINGS).clear()
+    w = MainWindow()
+    try:
+        w.load_folder(str(BUCK))
+        w.action_traces_laser()
+        d = w.laser_view
+        assert d.preset.currentText() == sl.STURDY_PRESET
+        said = d.preset_note.text()
+        assert not d.preset_note.isHidden()
+        assert "twice the etching time" in said and "proven" in said
+        assert "0.43 mm" in said and "30 passes" in said
+
+        d.preset.setCurrentIndex(d.preset.findText(sl.PROVEN_PRESET))
+        said = d.preset_note.text()
+        assert "shorts" in said and "0.22 mm" in said and "20 passes" in said
+        assert d.recipe().passes == 20 and d.recipe().offsets == 6
+
+        d.preset.setCurrentIndex(d.preset.findText(
+            "Wide isolation (concentric; uncalibrated)"))
+        assert d.preset_note.isHidden()
+        d.switch_kind("mask")
+        assert d.preset_note.isHidden()
+    finally:
+        QSettings(*sl._SETTINGS).clear()
+        w.close()

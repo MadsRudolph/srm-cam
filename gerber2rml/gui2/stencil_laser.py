@@ -82,8 +82,13 @@ SILK_PRESETS = {
     "Traces (sphawes)": xtool.SPHAWES_TRACES,
 }
 # Copper trace presets: FlatCAM-style concentric isolation + optional moat / rubout.
+# The first is the default. The sturdy one is the proven one with more passes
+# and a wider gap (xtool.STURDY_TRACES_RECIPE); the proven one stays as it was.
+STURDY_PRESET = "FR4 1.6 mm · sturdy (100 %, 1000 mm/s × 30, 0.43 mm gap)"
+PROVEN_PRESET = "FR4 1.6 mm · proven (100 %, 1000 mm/s × 20)"
 TRACES_PRESETS = {
-    "FR4 1.6 mm · proven (100 %, 1000 mm/s × 20)": xtool.FR4_TRACES_RECIPE,
+    STURDY_PRESET: xtool.STURDY_TRACES_RECIPE,
+    PROVEN_PRESET: xtool.FR4_TRACES_RECIPE,
     "FlatCAM isolation (concentric; uncalibrated)": xtool.DEFAULT_TRACES_RECIPE,
     "Wide isolation (concentric; uncalibrated)": xtool.WIDE_TRACES_RECIPE,
     "Moat hatch (uncalibrated)": xtool.MOAT_HATCH_RECIPE,
@@ -120,6 +125,40 @@ TEST_FIRE_PX_PER_MM = 16
 FACE_KINDS = ("traces", "mask")
 _LEGEND_NOUN = {"traces": "isolation trench", "stencil": "paste hole",
                 "mask": "mask opening", "silk": "silkscreen", "calibration": "test vectors"}
+
+
+# Said under the preset, so nobody is on one without knowing what it costs
+# and what the other one is.
+PRESET_NOTES = {
+    STURDY_PRESET:
+        "The default: 30 passes and a 0.43 mm gap round the copper, to get "
+        "every trench through. About twice the etching time of the proven "
+        "recipe; the time is in the bar below. \u201cFR4 1.6 mm \u00b7 proven\u201d is "
+        "still in the list.",
+    PROVEN_PRESET:
+        "The recipe from before: 20 passes and a 0.22 mm gap, about half the "
+        "sturdy one\u2019s time. It works, but it has left shorts on students\u2019 "
+        "boards. Look at every trench on the photo afterwards, re-etch what "
+        "still shines, and measure between neighbouring nets before you "
+        "solder.",
+}
+
+_TRACES_DEFAULT_KEY = "preset_traces_default"
+
+
+def traces_preset_choice(cfg):
+    """The traces preset this seat has chosen, by name.
+
+    When the default changes, a seat still on the old default (or on none)
+    moves to the new one, once: a student who never opened the list was on
+    the default, not on a choice. A preset somebody picked or saved stays,
+    and so does the old default once it is picked again."""
+    first = next(iter(TRACES_PRESETS))
+    if cfg.value(_TRACES_DEFAULT_KEY, "") != first:
+        cfg.setValue(_TRACES_DEFAULT_KEY, first)
+        if cfg.value("preset_traces", PROVEN_PRESET) == PROVEN_PRESET:
+            cfg.setValue("preset_traces", first)
+    return cfg.value("preset_traces", first)
 
 
 def _recipe_dict(r):
@@ -1188,6 +1227,9 @@ class StencilLaserDialog(QDialog):
         s.add(self.strategy_field)
         self.recipe_lbl = widgets.hint("")
         s.add(self.recipe_lbl)
+        self.preset_note = widgets.hint("")     # PRESET_NOTES, traces only
+        self.preset_note.setVisible(False)
+        s.add(self.preset_note)
         # The numbers live under a fold: pick a preset and cut; open it only
         # to tweak one, and save the tweak as a preset of its own.
         self.recipe_more = widgets.Disclosure("Adjust the numbers",
@@ -1387,7 +1429,7 @@ class StencilLaserDialog(QDialog):
             b.setAutoDefault(False)
             b.setDefault(False)
         self._sync_recipe_widgets()
-        self._fill_presets(cfg.value(self._key("preset"), next(iter(self.k["presets"]))))
+        self._fill_presets(self._chosen_preset(cfg))
         self._build_item()
         self._busy(False)
         self._tell_host_rings()
@@ -1915,8 +1957,7 @@ class StencilLaserDialog(QDialog):
         self.learn_btn.setVisible(self.kind == "stencil")
         self._sync_recipe_widgets()
         cfg = QSettings(*_SETTINGS)
-        self._fill_presets(cfg.value(self._key("preset"),
-                                     next(iter(self.k["presets"]))))
+        self._fill_presets(self._chosen_preset(cfg))
         self._build_item()
         if changed:
             self.kind_changed.emit(kind)
@@ -2509,6 +2550,11 @@ class StencilLaserDialog(QDialog):
         """Settings per kind; the stencil keeps the names it always had."""
         return name if self.kind == "stencil" else f"{name}_{self.kind}"
 
+    def _chosen_preset(self, cfg):
+        if self.kind == "traces":
+            return traces_preset_choice(cfg)
+        return cfg.value(self._key("preset"), next(iter(self.k["presets"])))
+
     def _saved_presets(self):
         try:
             return json.loads(QSettings(*_SETTINGS).value(self._key("presets"), "{}"))
@@ -2686,9 +2732,14 @@ class StencilLaserDialog(QDialog):
                     f"{', cross-hatched' if r.cross_hatch and not rings else ''} · "
                     f"{r.lines_per_cm:g} lines/cm ({r.interval:.3f} mm)")
         uncalibrated = (self.kind == "traces" and self.preset.currentText() in TRACES_PRESETS
-                        and "proven" not in self.preset.currentText())
+                        and self.preset.currentText() not in (STURDY_PRESET,
+                                                             PROVEN_PRESET))
         self.recipe_lbl.setText(("Uncalibrated starting values · " if uncalibrated else "")
                                + ("Changed from the preset · " if changed else "") + what)
+        note = (PRESET_NOTES.get(self.preset.currentText(), "")
+                if self.kind == "traces" else "")
+        self.preset_note.setText(note)
+        self.preset_note.setVisible(bool(note))
         self._estimate()
         self._tell_host_rings()
 
@@ -2698,7 +2749,7 @@ class StencilLaserDialog(QDialog):
         if self.kind == "traces":
             return self.offsets.value()
         cfg = QSettings(*_SETTINGS)
-        name = cfg.value("preset_traces", next(iter(TRACES_PRESETS)))
+        name = traces_preset_choice(cfg)
         presets = {k: _recipe_dict(v) for k, v in TRACES_PRESETS.items()}
         try:
             presets.update(json.loads(cfg.value("presets_traces", "{}")))

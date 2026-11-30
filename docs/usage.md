@@ -658,13 +658,22 @@ of times. SRM-CAM defaults to **Concentric passes (FlatCAM style)**:
 
 | Method | What it does | When to use |
 |---|---|---|
-| **Concentric passes (FlatCAM)** | Follows copper boundaries outward in concentric vector rings (default geometry: 6 rings ≈ 0.22 mm band), alternating sweep order each round | Native vector isolation, after calibrating on the same copper stock |
+| **Concentric passes (FlatCAM)** | Follows copper boundaries outward in concentric vector rings (default geometry: 12 rings ≈ 0.43 mm band), alternating sweep order each round | Native vector isolation, after calibrating on the same copper stock |
 | **Moat hatch (cross-hatched band)** | Hatches only the isolation band around copper traces and pads | When you want a cross-hatched moat without full rubout |
 | **Full rubout (sphawes / XCS)** | Hatches every empty millimetre inside the board outline | When all unused copper must be removed |
 
-**The proven recipe.** **FR4 1.6 mm · proven** is the default traces preset:
+**The default recipe.** **FR4 1.6 mm · sturdy** is the default traces preset:
+fiber, **100 %, 1000 mm/s, 30 kHz, 30 passes**, 12 concentric rings (a 0.43 mm
+gap, 0.04 mm kerf, 285 lines/cm). It is the proven recipe below with half as
+many passes again and twice the rings, made the default when students' boards
+came off the laser with shorts (Nov 2026). 30 passes at 1000 mm/s is inside the
+dose window the exposure grid found (600 × 20 is the dose of 33 at 1000). It
+takes about twice as long as the proven recipe.
+
+**The proven recipe.** **FR4 1.6 mm · proven** is unchanged and still in the
+list, for a board that needs its narrow gap:
 - **Settings:** fiber, **100 %, 1000 mm/s, 30 kHz, 20 passes**, with concentric
-  rings (6 rings, 0.04 mm kerf, 285 lines/cm).
+  rings (6 rings, a 0.22 mm gap, 0.04 mm kerf, 285 lines/cm).
 - **Result on the lab's F1 Ultra (16 Nov 2026):** the whole curtain-drive board
   came out with every net isolated and no fine trace burnt, in about five minutes
   of laser time, against about two hours with XCS's own fill (the old way).
@@ -738,7 +747,7 @@ What changes across the four jobs:
 | | Traces | Stencil | Solder mask | Silkscreen |
 |---|---|---|---|---|
 | Laser work | concentric vector rings (or moat/rubout) | outline cut, 30 passes in zones | filled, hatch lines | filled, hatch lines |
-| Default preset | FR4 1.6 mm · proven (100 %, 1000 mm/s × 20) | 0.1 mm 304 stainless | RemoveSolderMask (sphawes) | RemoveSolderMask (sphawes) |
+| Default preset | FR4 1.6 mm · sturdy (100 %, 1000 mm/s × 30, 0.43 mm gap) | 0.1 mm 304 stainless | RemoveSolderMask (sphawes) | RemoveSolderMask (sphawes) |
 | Align locks onto | the drilled holes (if present) | the holes it cut | the drilled holes | the drilled holes |
 | Learn the camera offset | no (uses the stencil's) | yes | no (uses the stencil's) | no (uses the stencil's) |
 

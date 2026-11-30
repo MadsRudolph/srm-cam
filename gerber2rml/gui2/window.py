@@ -476,7 +476,8 @@ class MainWindow(QMainWindow):
         self._stencil_result = None
         # And PCB traces etched directly on the xTool F1 Ultra.
         self._laser_traces = False
-        self._laser_offsets = xtool.DEFAULT_TRACE_OFFSETS
+        # The default preset's rings, until the laser page says its own.
+        self._laser_offsets = xtool.STURDY_TRACE_OFFSETS
         self._laser_traces_result = None
         self._registration = "fiducial"     # the lab standard; dowels drill the bed
         # How the board's copper is made (engine/method.py): None until a
@@ -6362,9 +6363,9 @@ class MainWindow(QMainWindow):
         self._laser_traces = bool(data.get("laser_traces", False))
         try:
             self._laser_offsets = max(1, int(
-                data.get("laser_offsets", xtool.DEFAULT_TRACE_OFFSETS)))
+                data.get("laser_offsets", xtool.STURDY_TRACE_OFFSETS)))
         except (TypeError, ValueError):
-            self._laser_offsets = xtool.DEFAULT_TRACE_OFFSETS
+            self._laser_offsets = xtool.STURDY_TRACE_OFFSETS
         self._solder_mask = bool(data.get("solder_mask", False))
         self._silkscreen = bool(data.get("silkscreen", False))
         try:

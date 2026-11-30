@@ -167,7 +167,7 @@
 <p>Lay the whole sheet on the bed, <strong>copper face up</strong>, the same way up as it came off the mill. Three things matter:</p>
 <ol class="steps">
   <li><span class="st">Square to the bed</span>Line the sheet's edges up with the bed's edges. <span class="ui">Calibrate</span> finds the board in any quarter turn, but only within about 4° of square.</li>
-  <li><span class="st">The board near the middle</span>The laser is weaker towards the edge of its field. The proven recipe gives the trenches more than 45&nbsp;mm from the bed's middle 10 extra passes, and beyond about 57&nbsp;mm the field test cleared nothing at all.</li>
+  <li><span class="st">The board near the middle</span>The laser is weaker towards the edge of its field. Both FR4 recipes give the trenches more than 45&nbsp;mm from the bed's middle 10 extra passes, and beyond about 57&nbsp;mm the field test cleared nothing at all.</li>
   <li><span class="st">Flat</span>If the sheet rocks, tape its corners down in the waste, clear of the board.</li>
 </ol>
 <figure class="anim" data-anim="lz-field">
@@ -226,10 +226,10 @@
   <figcaption>While it runs: <span class="say">Pass k of N</span>, the progress line, and <span class="ui">Left</span> counting down. Everything that could change the job is locked; the bed still zooms and pans. Rendered with no laser attached.</figcaption>
 </figure>
 <ul>
-  <li><strong>Pass k of N.</strong> The proven recipe makes 20 passes over every trench. With trenches more than 45&nbsp;mm from the bed's middle, N counts their 10 extra passes too (<a href="#field">Where on the bed</a>).</li>
+  <li><strong>Pass k of N.</strong> The default recipe makes 30 passes over every trench. With trenches more than 45&nbsp;mm from the bed's middle, N counts their 10 extra passes too (<a href="#field">Where on the bed</a>).</li>
   <li><strong>Cutting now.</strong> The trench being cut is drawn orange-red on the bed.</li>
   <li><strong>STOP</strong> stops it at once; so does <kbd>Esc</kbd>, from any page.</li>
-  <li><strong>When it is done</strong>, with <span class="ui">Photo when done</span> ticked, a new photo of the bed replaces the old one, and the page says <span class="say">Done at Z …: 40 trenches, 20 passes. Switch to Outlines to check them on the photo; select any that need more and run those again.</span></li>
+  <li><strong>When it is done</strong>, with <span class="ui">Photo when done</span> ticked, a new photo of the bed replaces the old one, and the page says <span class="say">Done at Z …: 40 trenches, 30 passes. Switch to Outlines to check them on the photo; select any that need more and run those again.</span></li>
   <li><strong>The rail row is ticked</strong> only after a whole run. A run of selected trenches, or a re-etch, does not tick it.</li>
 </ul>
 <figure class="anim" data-anim="lz-rings">
@@ -305,20 +305,29 @@
 </ul>
 
 <h2 id="recipe">The recipe</h2>
+<div class="warn"><span class="t">New default from v0.24: slower, and wider</span>
+<p>Traces are now etched with <strong>FR4 1.6 mm · sturdy</strong>: 30 passes instead of 20, and a 0.43&nbsp;mm gap round the copper instead of 0.22&nbsp;mm. Boards etched with the old default came back with shorts.</p>
+<ul>
+  <li><strong>It takes about twice as long.</strong> A 100&nbsp;×&nbsp;73&nbsp;mm board that took about 15 minutes now takes about 29. The time for your board is in the bar under the bed before you press <span class="ui">Etch the traces</span>.</li>
+  <li><strong>The old recipe is still there:</strong> <span class="ui">FR4 1.6 mm · proven</span>, second in the <span class="ui">Preset</span> list, unchanged. It is faster and finer, and it has made many good boards. If you pick it, look at every trench on the photo, re-etch what still shines, and measure between neighbouring nets before you solder.</li>
+  <li><strong>Draw new boards with the new rules:</strong> 0.40&nbsp;mm clearance and 0.50&nbsp;mm tracks, see <a href="make-a-board.html#rules">the design rules</a>.</li>
+</ul></div>
 <div class="side-by">
   <figure class="fig">
     <img src="img/lz_recipe.png" alt="The Recipe section on the Traces job: preset FR4 1.6 mm proven, Method Concentric passes (FlatCAM, fast), the summary line, and Adjust the numbers open with Power 100 %, Speed 1000 mm/s, Frequency 30 kHz, Passes 20, Isolation passes 6 rings, Cleared line width 0.040 mm, Line density 285 lines/cm, Rest 0 s, Edge passes 10 more beyond 45 mm from the bed's middle" loading="lazy">
     <figcaption><span class="ui">Adjust the numbers</span> open on the proven preset.</figcaption>
   </figure>
   <div>
-    <p><strong>FR4 1.6 mm · proven (100 %, 1000 mm/s × 20)</strong> is the default for traces: <strong>100&nbsp;%, 1000&nbsp;mm/s, 30&nbsp;kHz, 20 passes</strong>, 6 concentric rings round the copper (a 0.22&nbsp;mm gap), and 10 more passes beyond 45&nbsp;mm from the bed's middle.</p>
-    <p>On the lab's F1 Ultra it isolated every net of the curtain-drive board without burning a fine trace, in <strong>about five minutes of laser time</strong>. The same board took about two hours through xTool Creative Space's own fill, the old way.</p>
+    <p><strong>FR4 1.6 mm · sturdy (100 %, 1000 mm/s × 30, 0.43 mm gap)</strong> is the default for traces: <strong>100&nbsp;%, 1000&nbsp;mm/s, 30&nbsp;kHz, 30 passes</strong>, 12 concentric rings round the copper (a 0.43&nbsp;mm gap), and 10 more passes beyond 45&nbsp;mm from the bed's middle. It is the proven recipe with half as many passes again and twice the rings, to get every trench all the way through, and wide enough that a leftover spot of copper, or solder, does not bridge it. It takes about twice as long.</p>
+
+    <p><strong>FR4 1.6 mm · proven (100 %, 1000 mm/s × 20)</strong> is still in the list, unchanged: 20 passes, 6 rings, a 0.22&nbsp;mm gap. Pick it for a board that needs the narrow gap, and check every trench on the photo afterwards.</p>
+    <p>On the lab's F1 Ultra the proven recipe isolated every net of the curtain-drive board without burning a fine trace, in <strong>about five minutes of laser time</strong>. The same board took about two hours through xTool Creative Space's own fill, the old way.</p>
     <p>On a laser board the summary starts <em>Changed from the preset</em>. That is expected: SRM-CAM turns off <span class="ui">Etch drill hole centres inside pads</span> by itself, because the mill drilled the holes.</p>
   </div>
 </div>
 <ul>
   <li><span class="ui">Method</span>: <em>Concentric passes (FlatCAM, fast)</em>, the default; <em>Moat hatch (cross-hatched band)</em>; or <em>Full rubout (clear all non-copper)</em>.</li>
-  <li>The other presets say <em>uncalibrated</em>: starting points, not proven. Settings from xTool Creative Space's fill do not carry over to these rings.</li>
+  <li>The presets below those two say <em>uncalibrated</em>: starting points, not proven. Settings from xTool Creative Space's fill do not carry over to these rings.</li>
   <li>The mask and the silkscreen have their own recipes on their jobs: see <a href="solder-mask.html">Solder mask</a> and <a href="silkscreen.html">Silkscreen</a>.</li>
 </ul>
 
