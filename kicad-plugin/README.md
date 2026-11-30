@@ -38,12 +38,15 @@ rules that method has been cut with. Every number can be changed before
 |---|---|---|---|---|
 | Mill: 0.8 mm flat endmill | 1.0 | 0.85 | 0.8 | 0.85 / 0.85 / 0.5 |
 | Mill: 0.8 mm ball mill (0.44 mm channel) | 0.5 | 0.5 | 0.44 | 0.5 / 0.5 / 0.5 |
-| Fiber laser copper, holes and outline on the mill | 0.3 | 0.25 | 0.2 | 0.25 / 0.25 / 0.25 |
+| Fiber laser copper, holes and outline on the mill | 0.5 | 0.4 | 0.2 | 0.4 / 0.4 / 0.4 |
 
-All in mm; copper to the board edge 0.5 for each. The laser clears about
-0.22 mm round every copper edge (six isolation rings on the laser page), so
-a pour 0.25 mm off gives a trench no wider than the gap; at 0.5 mm the
-trench came out twice as wide. Every method drills on the mill, so the
+All in mm; copper to the board edge 0.5 for each. The laser's numbers are
+wider than it needs: it can etch a 0.25 mm gap and a 0.3 mm track, and those
+were the rules until students' boards came back with shorts (Nov 2026). A
+0.4 mm gap is not bridged by one spot of copper the laser left, or by solder,
+and the laser page's rings cover it from both sides with nothing left in the
+middle. A board drawn with the old rules keeps its 0.25 mm gaps until the
+window is applied to it again. Every method drills on the mill, so the
 smallest hole is SRM-CAM's drill (0.8 mm unless it says otherwise) and vias
 get 0.5 mm of copper round the hole.
 

@@ -37,8 +37,9 @@ METHOD_FILE = "method.json"
 
 # The narrowest gap between two nets each method can make, mm. The flat bit's
 # own width; the ball mill's channel at its 0.08 mm depth
-# (docs/bit-capabilities.md); the laser clears about 0.22 mm from each edge,
-# and the plugin's laser rules stop at 0.20.
+# (docs/bit-capabilities.md); the laser has etched 0.25 mm gaps, and the
+# plugin's laser rules stop at 0.20 (they ask for 0.40, which is a choice,
+# not the laser's limit).
 FLOOR = {FLAT: 0.8, BALL: 0.44, LASER: 0.2}
 
 

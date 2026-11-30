@@ -14,9 +14,13 @@ numbers that have been cut or etched in the lab:
 * **0.8 mm ball mill** - 0.44 mm channel at 0.08 mm deep. Clearance and tracks
   0.50 mm. Fine pitch and SMD.
 * **Fiber laser copper** (xTool F1 Ultra from SRM-CAM's laser page; holes and
-  outline on the mill). The laser clears about 0.22 mm out from every copper
-  edge (6 isolation rings), so a pour 0.25 mm from the copper gives a trench
-  that is about the gap itself. Tracks 0.30 mm, as on the curtain-drive board.
+  outline on the mill). Clearance and pour gap 0.40 mm, tracks 0.50 mm. The
+  laser can do 0.25 and 0.30, and those were the rules until students' boards
+  came back with shorts (Nov 2026): a gap that narrow is bridged by one spot
+  of copper the laser left, or by solder. 0.40 is a gap the laser page's rings
+  cover from both sides with nothing left between them, whether it etches 6
+  rings (0.22 mm from each edge) or the default 12 (0.43 mm). The floor stays
+  0.20, so a fine-pitch footprint can still have its own, narrower rule.
 
 ``floor`` is the narrowest gap the method can make at all. The board's own
 minimum clearance is set to it, so a documented exception (a custom rule for a
@@ -66,11 +70,15 @@ METHODS = (
     {"id": "laser",
      "name": "Fiber laser copper (holes and outline on the mill)",
      "about": "Copper etched on the xTool F1 Ultra from SRM-CAM's laser page; "
-              "drilling and the cut-out stay on the SRM-20. The laser clears "
-              "about 0.22 mm round every copper edge, so the pour stands "
-              "0.25 mm off: a trench no wider than the gap.",
-     "values": {"track": 0.3, "clearance": 0.25, "floor": 0.2,
-                "pour_gap": 0.25, "thermal_gap": 0.25, "pour_min": 0.25,
+              "drilling and the cut-out stay on the SRM-20. Gaps of 0.4 mm "
+              "and tracks of 0.5 mm: wider than the laser needs, so a spot "
+              "of copper it leaves, or a drop of solder, does not short two "
+              "nets. The laser still makes 0.25 mm gaps and 0.3 mm tracks, "
+              "the rules before plugin 1.6: type them in below for a board that "
+              "needs them, and check that board for shorts before you "
+              "solder.",
+     "values": {"track": 0.5, "clearance": 0.4, "floor": 0.2,
+                "pour_gap": 0.4, "thermal_gap": 0.4, "pour_min": 0.4,
                 "edge": 0.5}},
 )
 

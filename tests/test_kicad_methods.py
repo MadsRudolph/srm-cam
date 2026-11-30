@@ -46,9 +46,11 @@ def test_the_numbers_are_the_ones_that_were_cut():
     flat, ball, laser = (M.defaults(i) for i in ("mill_flat", "mill_ball", "laser"))
     assert (flat["track"], flat["clearance"]) == (1.0, 0.85)
     assert (ball["track"], ball["clearance"]) == (0.5, 0.5)
-    # the laser clears ~0.22 mm round every edge: the pour stands 0.25 mm off
-    assert laser["pour_gap"] == laser["thermal_gap"] == laser["pour_min"] == 0.25
-    assert laser["track"] == 0.3
+    # wider than the laser needs: 0.25 mm gaps shorted on students' boards
+    assert laser["clearance"] == 0.4
+    assert laser["pour_gap"] == laser["thermal_gap"] == laser["pour_min"] == 0.4
+    assert laser["track"] == 0.5
+    assert laser["floor"] == 0.2          # a fine-pitch rule may still go under
 
 
 def test_every_method_drills_with_the_drill_srm_cam_has():
@@ -67,12 +69,12 @@ def test_no_method_asks_for_a_gap_under_its_own_floor():
 def test_laser_lowers_the_pour_and_clearance_of_a_milled_board():
     ops = M.plan(_board(), M.defaults("laser"))
     got = {(t if isinstance(t, str) else t[0], k): new for t, k, _o, new in ops}
-    assert got[("zone", "clearance")] == 0.25
-    assert got[("zone", "thermal_gap")] == 0.25
-    assert got[("zone", "pour_min")] == 0.25
-    assert got[("class", "clearance")] == 0.25
+    assert got[("zone", "clearance")] == 0.4
+    assert got[("zone", "thermal_gap")] == 0.4
+    assert got[("zone", "pour_min")] == 0.4
+    assert got[("class", "clearance")] == 0.4
     assert got[("board", "floor")] == 0.2
-    assert got[("zone_defaults", "clearance")] == 0.25
+    assert got[("zone_defaults", "clearance")] == 0.4
 
 
 def test_mill_raises_a_laser_board_back():
@@ -92,7 +94,8 @@ def test_a_board_already_set_needs_nothing():
 
 
 def test_a_wider_power_class_keeps_its_tracks():
-    board = _board(extra_classes={"Power": {"clearance": 0.5, "track": 1.0,
+    board = _board(track=0.3,
+                   extra_classes={"Power": {"clearance": 0.5, "track": 1.0,
                                             "via_drill": 0.8, "via_dia": 1.8}})
     ops = M.plan(board, M.defaults("laser"))
     assert not [o for o in ops if o[0] == ("class", "Power") and o[1] == "track"]
@@ -113,8 +116,8 @@ def test_holes_are_only_ever_raised_to_the_drill():
 def test_every_change_reads_as_a_line():
     ops = M.plan(_board(), M.defaults("laser"))
     lines = [M.describe(o, ["GND"]) for o in ops]
-    assert "Zone GND clearance to other copper 0.50 -> 0.25 mm" in lines
-    assert "Net class Default clearance 0.50 -> 0.25 mm" in lines
+    assert "Zone GND clearance to other copper 0.50 -> 0.40 mm" in lines
+    assert "Net class Default clearance 0.50 -> 0.40 mm" in lines
 
 
 def test_send_check_follows_the_method():

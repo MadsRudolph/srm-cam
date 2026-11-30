@@ -1,7 +1,7 @@
 /* One gap, three methods. Two nets of copper with a gap between them, to scale,
    under each way SRM-CAM makes copper: the 0.8 mm flat end mill (a 0.8 mm channel),
    the 0.8 mm ball mill (0.44 mm at the copper surface) and the fiber laser (rings
-   that clear about 0.22 mm out from every copper edge, nothing under 0.20 mm).
+   that clear about 0.43 mm out from every copper edge, nothing under 0.20 mm).
    Drag the gap: each panel says whether its tool can separate the nets. The numbers
    under each panel are what KiCad's "Set design rules for SRM-CAM" writes for that
    method (kicad-plugin/srm20area/methods.py). */
@@ -14,8 +14,8 @@
       floor: 0.80, clearance: 0.85, track: 1.0, color: C.copperHi },
     { name: "Ball mill", tool: "0.44 mm channel at the copper", kind: "mill", width: 0.44,
       floor: 0.44, clearance: 0.50, track: 0.5, color: C.caution },
-    { name: "Laser", tool: "rings, 0.22 mm from each edge", kind: "laser", width: 0.22,
-      floor: 0.20, clearance: 0.25, track: 0.3, color: C.live }
+    { name: "Laser", tool: "rings, 0.43 mm from each edge", kind: "laser", width: 0.22,
+      reach: 0.43, floor: 0.20, clearance: 0.40, track: 0.5, color: C.live }
   ];
   var GMIN = 0.15, GMAX = 1.0;
 
@@ -133,12 +133,12 @@
           p.why.textContent = g > 2 * m.width ? "Two cuts; the copper between is on no net"
             : "The channel fits the gap";
         } else {
-          var r = Math.min(0.22, g / 2 + 0.001) * K;
+          var r = Math.min(m.reach, g / 2 + 0.001) * K;
           A.set(p.cuts[0], { x: xl, width: Math.min(r, gp), opacity: 1 });
           A.set(p.cuts[1], { x: xr - Math.min(r, gp), width: Math.min(r, gp), opacity: 1 });
-          A.set(p.bridge, { x: xl, width: gp, opacity: g > 0.44 ? 1 : 0 });
+          A.set(p.bridge, { x: xl, width: gp, opacity: g > 2 * m.reach ? 1 : 0 });
           A.set(p.tool, { x: xl, width: gp });
-          p.why.textContent = g > 0.44 ? "Rings from each edge; the rest is on no net"
+          p.why.textContent = g > 2 * m.reach ? "Rings from each edge; the rest is on no net"
             : "The rings clear the whole gap";
         }
       });

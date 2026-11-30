@@ -117,12 +117,12 @@
     How is this board made? <span class="sel">Fiber laser copper (holes and outline on the mill) ▾</span>
     <div class="tbl-wrap"><table>
       <tr><th></th><th>Board now</th><th>Set to (mm)</th></tr>
-      <tr><td>Track width</td><td>0.25</td><td>0.30</td></tr>
-      <tr><td>Clearance (net classes)</td><td>0.20</td><td>0.25</td></tr>
+      <tr><td>Track width</td><td>0.25</td><td>0.50</td></tr>
+      <tr><td>Clearance (net classes)</td><td>0.20</td><td>0.40</td></tr>
       <tr><td>Board minimum clearance</td><td>0.00</td><td>0.20</td></tr>
-      <tr><td>Pour to other copper</td><td>0.50</td><td>0.25</td></tr>
-      <tr><td>Thermal relief gap</td><td>0.50</td><td>0.25</td></tr>
-      <tr><td>Pour minimum width</td><td>0.25</td><td>0.25</td></tr>
+      <tr><td>Pour to other copper</td><td>0.50</td><td>0.40</td></tr>
+      <tr><td>Thermal relief gap</td><td>0.50</td><td>0.40</td></tr>
+      <tr><td>Pour minimum width</td><td>0.25</td><td>0.40</td></tr>
       <tr><td>Copper to board edge</td><td>0.50</td><td>0.50</td></tr>
       <tr><td>Smallest hole (drill)</td><td>0.80</td><td>0.80</td></tr>
     </table></div>
@@ -133,7 +133,7 @@
 <p class="shotlist">A drawing of the window with its real labels (KiCad's own windows cannot be screenshotted here). The "Board now" column is an example; the "Set to" column is the laser's numbers.</p>
 <ul>
   <li><strong>The three methods:</strong> <span class="ui">Mill: 0.8 mm flat endmill</span>, <span class="ui">Mill: 0.8 mm ball mill (0.44 mm channel)</span> and <span class="ui">Fiber laser copper (holes and outline on the mill)</span>. The numbers each one writes are in <a href="make-a-board.html#rules">the rules table</a>, with the animation.</li>
-  <li><strong>After Apply</strong> a message lists every change ("Net class Default clearance 0.20 -> 0.25 mm" and so on), says the pours are refilled and the tracks are where they were, and reminds you to save. Then <strong>save the board</strong> (Ctrl+S) and run <span class="menu-path">Inspect › Design Rules Checker</span>.</li>
+  <li><strong>After Apply</strong> a message lists every change ("Net class Default clearance 0.20 -> 0.40 mm" and so on), says the pours are refilled and the tracks are where they were, and reminds you to save. Then <strong>save the board</strong> (Ctrl+S) and run <span class="menu-path">Inspect › Design Rules Checker</span>.</li>
   <li><strong>What it changes:</strong> clearances and pours are set up or down to the method; the Default class's track width is set, other classes are only raised; via and hole sizes are only ever raised.</li>
   <li><strong>Custom rules</strong> (fine-pitch footprints) are not touched; orange notes under the grid warn about them. After editing them, run DRC once so KiCad reads them again, then refill (B).</li>
   <li>The choice is kept in <code>srm-cam/method.json</code> beside the board, so the window opens on it next time and SRM-CAM reads it. Without one, the window guesses from the board's rules.</li>

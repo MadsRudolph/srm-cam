@@ -126,6 +126,13 @@
 <p>The buttons, the check, the files and the by-hand export are on <a href="kicad.html">From KiCad</a>.</p>
 
 <h3 id="rules">The design rules, by method</h3>
+<div class="warn"><span class="t">The laser's rules are wider from plugin 1.6</span>
+<p><strong>Clearance 0.40&nbsp;mm (was 0.25) and tracks 0.50&nbsp;mm (was 0.30).</strong> Boards drawn at 0.25&nbsp;mm came back with shorts: a gap that narrow is bridged by one spot of copper the laser left, or by solder.</p>
+<ul>
+  <li><strong>A board you already drew</strong> keeps its old gaps. Press <span class="ui">Set design rules for SRM-CAM</span> again, <span class="ui">Apply</span>, then run DRC and move what it marks.</li>
+  <li><strong>You can still use the old numbers.</strong> Type 0.25 and 0.30 into the window before <span class="ui">Apply</span>, for a fine-pitch board that needs them. The laser makes them; check that board for shorts before you solder.</li>
+  <li><strong>Etching takes longer too:</strong> the laser's default recipe now makes more passes over a wider gap, about twice the time. See <a href="laser.html#recipe">The recipe</a>.</li>
+</ul></div>
 <p>What <span class="ui">Set design rules for SRM-CAM</span> writes into the board, laid out the way KiCad's <span class="menu-path">File › Board Setup…</span> shows it. Set the same numbers by hand if you don't use the button. All in millimetres.</p>
 <div class="tbl-wrap"><table>
 <tr><th>KiCad setting</th><th>Laser copper</th><th>Ball mill</th><th>Flat mill</th></tr>
@@ -134,22 +141,22 @@
 <tr><td>Copper to edge clearance</td><td><strong>0.50</strong></td><td>0.50</td><td>0.50</td></tr>
 <tr><td>Minimum through hole</td><td><strong>0.80</strong></td><td>0.80</td><td>0.80</td></tr>
 <tr><td colspan="4"><span class="menu-path">Design Rules › Net Classes</span>, every class</td></tr>
-<tr><td>Clearance</td><td><strong>0.25</strong></td><td>0.50</td><td>0.85</td></tr>
-<tr><td>Track width (Default class; others only raised to it)</td><td><strong>0.30</strong></td><td>0.50</td><td>1.00</td></tr>
+<tr><td>Clearance</td><td><strong>0.40</strong></td><td>0.50</td><td>0.85</td></tr>
+<tr><td>Track width (Default class; others only raised to it)</td><td><strong>0.50</strong></td><td>0.50</td><td>1.00</td></tr>
 <tr><td>Via hole</td><td><strong>0.80</strong></td><td>0.80</td><td>0.80</td></tr>
 <tr><td>Via size</td><td><strong>1.80</strong></td><td>1.80</td><td>1.80</td></tr>
 <tr><td colspan="4"><span class="menu-path">Zone properties</span>, every zone and the defaults for new ones</td></tr>
-<tr><td>Clearance</td><td><strong>0.25</strong></td><td>0.50</td><td>0.85</td></tr>
-<tr><td>Minimum width</td><td><strong>0.25</strong></td><td>0.50</td><td>0.50</td></tr>
-<tr><td>Thermal relief gap</td><td><strong>0.25</strong></td><td>0.50</td><td>0.85</td></tr>
+<tr><td>Clearance</td><td><strong>0.40</strong></td><td>0.50</td><td>0.85</td></tr>
+<tr><td>Minimum width</td><td><strong>0.40</strong></td><td>0.50</td><td>0.50</td></tr>
+<tr><td>Thermal relief gap</td><td><strong>0.40</strong></td><td>0.50</td><td>0.85</td></tr>
 </table></div>
 <figure class="anim" data-anim="mb-rules">
-  <figcaption><span class="k">One gap, three methods</span>Drag the gap between two nets. Each method's tool is drawn to scale: the flat mill's 0.8&nbsp;mm channel, the ball mill's 0.44&nbsp;mm, and the laser's rings clearing about 0.22&nbsp;mm from each copper edge. Under each are the rules <span class="ui">Set design rules for SRM-CAM</span> writes for it.</figcaption>
+  <figcaption><span class="k">One gap, three methods</span>Drag the gap between two nets. Each method's tool is drawn to scale: the flat mill's 0.8&nbsp;mm channel, the ball mill's 0.44&nbsp;mm, and the laser's rings clearing about 0.43&nbsp;mm from each copper edge. Under each are the rules <span class="ui">Set design rules for SRM-CAM</span> writes for it.</figcaption>
 </figure>
 <ul>
   <li><strong>Minimum clearance</strong> is the narrowest gap the method can make at all. A custom rule for a fine-pitch footprint may go below the net-class clearance, never below this.</li>
   <li><strong>Holes are drilled on the mill</strong> whatever makes the copper, so every method asks for the 0.8&nbsp;mm drill as the smallest hole, with 0.5&nbsp;mm of copper round a via. Holes and vias are only ever raised, never made smaller.</li>
-  <li><strong>Why 0.25 on the laser:</strong> it clears about 0.22&nbsp;mm out from every copper edge (6 rings), so a pour 0.25&nbsp;mm off leaves a trench no wider than the gap.</li>
+  <li><strong>Why 0.40 on the laser, when it can do 0.25:</strong> a 0.25&nbsp;mm gap is bridged by one spot of copper the laser left, or by a drop of solder, and boards drawn that fine came back with shorts. At 0.40&nbsp;mm the rings from the two copper edges meet in the middle with nothing left between them. A board drawn with the old rules keeps its 0.25&nbsp;mm gaps until you press <span class="ui">Apply</span> on it again and run DRC.</li>
 </ul>
 
 <h2 id="open">Open it: Your board, Check it</h2>
