@@ -283,11 +283,11 @@ details.ts-item > summary:focus-visible { outline: 2px solid var(--live); outlin
 <p><span class="k">Cause</span>Calibrate finds a board by its holes, and <span class="ui">Align</span> in Novice needs at least two.</p>
 <p><span class="k">Fix</span>Drag the drawing onto the copper in the photo and press <span class="ui">Calibrate</span>: it focuses, corrects the camera and leaves the job where you put it (<span class="say">No drilled holes, so the job stays where it is</span>). Check it with <span class="ui">Show where</span>, then etch.</p>
 </div></details>
-<details class="ts-item" id="laser-no-answer" data-cat="calibrate" data-q="laser not answering no answer connect usb xtool f1 ultra network chip not asked 201.234.3.1">
+<details class="ts-item" id="laser-no-answer" data-cat="calibrate" data-q="laser not answering no answer connect usb xtool f1 ultra network chip not asked 201.234.3.1 201.234.4.1 mac connection refused errno 61">
 <summary>&ldquo;No answer from the laser at 201.234.3.1&rdquo;</summary>
 <div class="ts-body">
-<p><span class="k">Cause</span>The F1 Ultra is not plugged into this PC, is off, or is still starting. Over USB it shows up as a network adapter, with the laser at 201.234.3.1. The chip at the top right turns red: <span class="ui">Laser: no answer</span>.</p>
-<p><span class="k">Fix</span>Check the USB cable and that the laser is on, wait for it to finish starting, and try again. No driver or xTool Creative Space is needed.</p>
+<p><span class="k">Cause</span>The F1 Ultra is not plugged into this PC, is off, or is still starting. Over USB it shows up as a network adapter, with the laser at 201.234.3.1 on Windows and 201.234.4.1 on a Mac. The chip at the top right turns red: <span class="ui">Laser: no answer</span>.</p>
+<p><span class="k">Fix</span>Check the USB cable and that the laser is on, wait for it to finish starting, and try again. No driver or xTool Creative Space is needed. On a Mac, if the message ends in <span class="say">[Errno 61] Connection refused</span>, this SRM-CAM is older than the Mac address and is asking at the Windows one: update it.</p>
 </div></details>
 
 <h2 id="laser" data-cat-title="laser" data-short="Etching">On the laser: etching the traces</h2>

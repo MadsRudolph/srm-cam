@@ -185,6 +185,24 @@ def handoff_address(platform=None, uid=None, tmp=None):
     return str(PurePosixPath(tmp) / f"srm-cam-{uid}.sock")
 
 
+XTOOL_USB_HOST_WINDOWS = "201.234.3.1"
+XTOOL_USB_HOST_MACOS = "201.234.4.1"
+
+
+def xtool_usb_host(platform=None):
+    """Where the xTool F1 Ultra answers when it is plugged in by USB.
+
+    The laser's USB network link puts it at a different address on each OS:
+    ``201.234.3.1`` on Windows, ``201.234.4.1`` on macOS. xTool's own support
+    page gives both (support.xtool.com/article/1778), and a Mac at the
+    Windows address gets "Connection refused". Checked on an F1 Ultra,
+    firmware 40.52, on macOS: ``http://201.234.4.1:8080/system?action=version_v2``
+    answers. Linux keeps the Windows address, which is what it had before;
+    nobody has checked a laser on Linux yet.
+    """
+    return XTOOL_USB_HOST_MACOS if _is_macos(platform) else XTOOL_USB_HOST_WINDOWS
+
+
 def default_serial_port(platform=None):
     """The port to fall back to when nothing is selected, or None.
 

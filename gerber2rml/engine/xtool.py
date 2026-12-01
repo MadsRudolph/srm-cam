@@ -29,7 +29,9 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-HOST = "201.234.3.1"
+from gerber2rml.platform import xtool_usb_host
+
+HOST = xtool_usb_host()     # 201.234.3.1 on Windows, 201.234.4.1 on a Mac
 HTTP_PORT = 8080
 BED_MM = 234.0
 FOCUS_OFFSET = 8.0          # focus Z = XCS material thickness + 8 (xTool Studio)
