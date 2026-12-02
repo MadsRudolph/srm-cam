@@ -805,7 +805,8 @@ the kerf, which gets no hole.
 ### Cutting it
 
 **Cut it on the xTool…** opens the laser page. The F1 Ultra must be plugged into
-this PC by USB. It shows up as a network adapter, with the laser at 201.234.3.1.
+this PC by USB. It shows up as a network adapter, with the laser at 201.234.3.1
+(201.234.4.1 on a Mac).
 XCS is not needed.
 
 The page is laid out like XCS: a toolbar over the bed picture, cards on the right

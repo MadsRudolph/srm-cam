@@ -34,6 +34,29 @@ def test_default_serial_port_refuses_to_guess_off_windows():
     assert plat.default_serial_port("darwin") is None
 
 
+def test_xtool_usb_host_differs_between_windows_and_macos():
+    """The F1 Ultra's USB link is at a different address on a Mac. With the
+    Windows one, a Mac gets "Connection refused" and the laser never answers."""
+    assert plat.xtool_usb_host("win32") == "201.234.3.1"
+    assert plat.xtool_usb_host("darwin") == "201.234.4.1"
+    assert plat.xtool_usb_host("linux") == "201.234.3.1"
+
+
+def test_no_xtool_address_literals_outside_platform():
+    """The address belongs in one place, as the COM port does, so that a
+    second OS cannot be missed again."""
+    import re
+    root = Path(__file__).parent.parent / "gerber2rml"
+    offenders = [f"{p.relative_to(root)}:{i}: {line.strip()[:70]}"
+                 for p in root.rglob("*.py") if p.name != "platform.py"
+                 for i, line in enumerate(
+                     p.read_text(encoding="utf-8").split("\n"), 1)
+                 if re.search(r'"201\.234\.\d+\.\d+"', line)]
+    assert not offenders, (
+        "hardcoded xTool address(es) - use platform.xtool_usb_host():\n  "
+        + "\n  ".join(offenders))
+
+
 def test_reveal_selects_the_file_on_windows():
     cmd = plat.reveal_command(Path(r"C:\work\board_traces.nc"), "win32")
     assert cmd[0] == "explorer"
