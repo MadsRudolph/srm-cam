@@ -197,3 +197,33 @@ def test_inquiry_refuses_the_registers_that_silence_the_laser():
         with pytest.raises(ValueError):
             device.build_inquiry(reg)
     assert device.build_inquiry("2") == device.STATUS_QUERY
+
+
+def _status_answer():
+    from gerber2rml.engine.gcc_spirit import device
+    body = b"\x1b\x00\x1cHAAS" + bytes(17)
+    return body + device.gcc_crc(body).to_bytes(4, "big")
+
+
+def test_answer_fits_tells_status_from_text():
+    from gerber2rml.engine.gcc_spirit import device
+    st = _status_answer()
+    assert len(st) == 28 and device.check_answer(st)
+    assert device.answer_fits("2", st) and device.answer_fits("0", st)
+    assert not device.answer_fits("F", st) and not device.answer_fits("X", st)
+    text = b"H1.0,03.09-04,25,"
+    assert device.answer_fits("X", text) and not device.answer_fits("2", text)
+    bad = st[:-1] + bytes([st[-1] ^ 1])                 # CRC broken: not a status
+    assert not device.answer_fits("2", bad)
+
+
+def test_ask_skips_an_answer_meant_for_another_program(monkeypatch):
+    """Two programs polling one laser can swap answers: ask() keeps asking
+    until the answer is the kind its register gives. Faked: nothing opened."""
+    from gerber2rml.engine.gcc_spirit import device
+    answers = [b"H1.0,03.09-04,", _status_answer()]
+    monkeypatch.setattr(device, "_read_status", lambda node, t, q: answers.pop(0))
+    assert device.ask("/dev/usb/fake", "2") == _status_answer()
+    assert answers == []
+    answers[:] = [_status_answer(), b"GCC Spirit"]
+    assert device.ask("/dev/usb/fake", "F") == b"GCC Spirit"

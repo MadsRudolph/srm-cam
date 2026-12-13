@@ -193,6 +193,13 @@ def machine_settings(node: str, timeout: float = 1.0) -> list[str] | None:
     raise OSError(16, "laser port busy")
 
 
+def answer_fits(reg: str, a: bytes) -> bool:
+    """Is ``a`` the kind of answer register ``reg`` gives? Status (0, 2) is
+    binary with the HAAS header and a good CRC; F and X are ASCII text."""
+    status = a[:7] == b"\x1b\x00\x1cHAAS" and check_answer(a)
+    return status if reg in ("0", "2") else not status
+
+
 def check_answer(st: bytes) -> bool:
     return len(st) > 4 and gcc_crc(st[:-4]) == int.from_bytes(st[-4:], "big")
 
@@ -204,7 +211,13 @@ def ask(node: str, reg: str, value: int = 0, timeout: float = 1.0, tries: int = 
     for _ in range(tries):
         try:
             with LOCK:
-                return _read_status(node, timeout, build_inquiry(reg, value))
+                a = _read_status(node, timeout, build_inquiry(reg, value))
+            # Another program polling the same laser (the app) can read our
+            # answer and we theirs: keep only an answer of the kind asked for.
+            if a is not None and not answer_fits(reg, a):
+                time.sleep(0.05)
+                continue
+            return a
         except OSError as e:
             if e.errno != 16:
                 raise

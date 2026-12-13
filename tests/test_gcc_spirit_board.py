@@ -14,6 +14,9 @@ from gerber2rml.engine.gcc_spirit.layout import make_job
 
 WROOM = Path(__file__).parent / "fixtures" / "stencil_wroom"
 posix = pytest.mark.skipif(sys.platform == "win32", reason="POSIX sysfs")
+# conftest stubs discovery out for every test; this module's own copy is the
+# real one, used only with the sysfs glob faked below
+_REAL_FIND_LASERS = device.find_lasers
 
 
 def test_stencil_part_from_kicad_folder():
@@ -83,7 +86,14 @@ def test_mill_found_next_to_the_gcc_laser(tmp_path, monkeypatch):
     monkeypatch.setattr(device.glob, "glob",
                         lambda pat: sorted(str(p) for p in cls.glob("lp*"))
                         if pat == "/sys/class/usbmisc/lp*" else real_glob(pat))
+    monkeypatch.setattr(device, "find_lasers", _REAL_FIND_LASERS)
     lasers = device.find_lasers()
     assert [(l["node"], l["is_gcc"]) for l in lasers] == [("/dev/usb/lp0", True),
                                                           ("/dev/usb/lp1", False)]
     assert device.default_node() == "/dev/usb/lp0"
+
+
+def test_windows_leaves_the_co2_laser_to_gccs_driver():
+    from gerber2rml import platform as plat
+    assert plat.co2_laser_owned_by_vendor_driver("win32")
+    assert not plat.co2_laser_owned_by_vendor_driver("linux")

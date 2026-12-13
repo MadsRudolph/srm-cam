@@ -35,6 +35,12 @@ def _is_macos(platform=None):
     return _plat(platform) == MACOS
 
 
+def co2_laser_owned_by_vendor_driver(platform=None):
+    """True where GCC's own driver owns the CO2 laser's USB device (Windows):
+    SRM-CAM has no printer node to write a job to there, only a .gcc file."""
+    return _is_windows(platform)
+
+
 @dataclass(frozen=True)
 class Capabilities:
     """What the host OS supports.
