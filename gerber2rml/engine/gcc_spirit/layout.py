@@ -1,0 +1,208 @@
+"""Parts placed on the bed: the model behind the GUI (no Qt here)."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from gerber2rml.engine.gcc_spirit import geometry
+from gerber2rml.engine.gcc_spirit.job import Layer, PenSetting, build_job
+
+Polyline = list[tuple[float, float]]
+SCORE_COLOURS = {"#0000ff"}
+
+
+@dataclass
+class Part:
+    name: str
+    raw: dict[str, list[Polyline]]   # colour/layer -> polylines, file coordinates (mm, y down)
+    mode: str = "cut"                # "cut" | "score" | "colour" (blue = score, rest = cut)
+    x: float = 0.0                   # bed position of the part's top-left corner, mm
+    y: float = 0.0
+    rot: int = 0                     # 0, 90, 180, 270 (clockwise)
+    _cache: dict = field(default_factory=dict, repr=False)
+
+    @property
+    def has_blue(self) -> bool:
+        return any(k in SCORE_COLOURS for k in self.raw)
+
+    def local(self) -> dict[str, list[Polyline]]:
+        """op -> polylines, rotated, top-left of the bounding box at (0, 0)."""
+        key = (self.mode, self.rot)
+        if key in self._cache:
+            return self._cache[key]
+        ops: dict[str, list[Polyline]] = {}
+        for colour, pls in self.raw.items():
+            if self.mode == "colour":
+                op = "score" if colour in SCORE_COLOURS else "cut"
+            else:
+                op = self.mode
+            ops.setdefault(op, []).extend(pls)
+        allp = [pl for pls in ops.values() for pl in pls]
+        x0, y0, x1, y1 = geometry.bbox(allp)
+        w, h = x1 - x0, y1 - y0
+
+        def tf(p):
+            x, y = p[0] - x0, p[1] - y0
+            if self.rot == 90:
+                return (h - y, x)
+            if self.rot == 180:
+                return (w - x, h - y)
+            if self.rot == 270:
+                return (y, w - x)
+            return (x, y)
+
+        out = {op: [[tf(p) for p in pl] for pl in pls] for op, pls in ops.items()}
+        self._cache.clear()
+        self._cache[key] = out
+        return out
+
+    def size(self) -> tuple[float, float]:
+        x0, y0, x1, y1 = geometry.bbox([pl for pls in self.local().values() for pl in pls])
+        return x1 - x0, y1 - y0
+
+    def placed(self) -> dict[str, list[Polyline]]:
+        return {op: [[(x + self.x, y + self.y) for x, y in pl] for pl in pls]
+                for op, pls in self.local().items()}
+
+
+def load_part(path: Path) -> Part:
+    raw = geometry.load(Path(path))
+    raw = {k: v for k, v in raw.items() if v}
+    if not raw:
+        raise ValueError(f"{Path(path).name}: no lines found")
+    p = Part(Path(path).stem, raw)
+    if p.has_blue:
+        p.mode = "colour"
+    return p
+
+
+def arrange(parts: list[Part], width: float, height: float, gap: float = 3.0,
+            rotate: bool = True) -> bool:
+    """Shelf-pack parts into width x height, biggest first, trying both
+    orientations and keeping the packed height low. False if they don't fit."""
+    x, y, shelf = 0.0, 0.0, 0.0
+    ok = True
+    for p in sorted(parts, key=lambda p: -(p.size()[0] * p.size()[1])):
+        base = p.rot
+        best = None
+        for r in ([base, (base + 90) % 360] if rotate else [base]):
+            p.rot = r
+            w, h = p.size()
+            if w > width + 1e-6:
+                continue
+            if x + w <= width + 1e-6:      # same shelf
+                cand = (y + max(shelf, h), 0, r, x, y, max(shelf, h))
+            else:                          # new shelf
+                ny = y + shelf + gap
+                cand = (ny + h, 1, r, 0.0, ny, h)
+            if best is None or cand[:2] < best[:2]:
+                best = cand
+        if best is None:
+            p.rot, ok = base, False
+            continue
+        _, new_shelf, p.rot, p.x, p.y, shelf = best
+        if new_shelf:
+            y = p.y
+        w, h = p.size()
+        x = p.x + w + gap
+        if p.y + h > height + 1e-6:
+            ok = False
+    return ok
+
+
+def make_job(parts: list[Part], settings: dict[str, PenSetting], passes: int = 1, name: str = "job",
+             autofocus: bool = False, air: bool = True, kerf: float = 0.0,
+             spread: bool = False, free_margin: float = 0.0, burn_holes: float = 0.0,
+             bed: tuple[float, float] = (740.0, 460.0)) -> bytes:
+    """kerf: full cut width in mm; cut outlines are offset per part so parts
+    come out at their drawn size (scoring lines are not offset)."""
+    # per op: holes (cut first) and the rest (outlines, cut after the holes)
+    holes_by: dict[str, list[Polyline]] = {}
+    rest_by: dict[str, list[Polyline]] = {}
+    for p in parts:
+        placed = p.placed()
+        marks = placed.get("score", [])
+        for op, pls in placed.items():
+            if op != "cut":
+                rest_by.setdefault(op, []).extend(pls)
+                continue
+            # marked/scored outlines of the same part decide what is a hole
+            holes, rest = geometry.split_holes(pls, context=marks)
+            if burn_holes > 0:
+                # burn holes away with fill lines instead of tracing them
+                holes = geometry.burn_out(holes, burn_holes, kerf)
+            elif kerf > 0:
+                holes = geometry.kerf_offset(holes, kerf, context=rest + marks)
+            if kerf > 0:
+                rest = geometry.kerf_offset(rest, kerf, context=marks)
+            holes_by.setdefault(op, []).extend(holes)
+            rest_by.setdefault(op, []).extend(rest)
+    layers = []
+    for op in ("score", "cut"):  # scoring first, cutting last
+        holes = holes_by.get(op, [])
+        holes = geometry.spread_heat(holes) if spread else geometry.inner_first(holes)
+        pls = holes + geometry.inner_first(rest_by.get(op, []))
+        if op == "cut" and free_margin > 0:
+            # cut each part free of the sheet, last of all
+            pls += free_frames(parts, free_margin, bed)
+        if pls:
+            layers.append(Layer(op, settings[op], passes=passes, air=air, polylines=pls))
+    return build_job(layers, name=name, autofocus=autofocus)
+
+
+def free_frames(parts: list[Part], margin: float, bed=(740.0, 460.0)) -> list[Polyline]:
+    """A rectangle `margin` mm outside each part, clamped to the bed."""
+    out = []
+    for p in parts:
+        w, h = p.size()
+        x0, y0 = max(0.0, p.x - margin), max(0.0, p.y - margin)
+        x1, y1 = min(bed[0], p.x + w + margin), min(bed[1], p.y + h + margin)
+        out.append([(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)])
+    return out
+
+
+def frame_paths(parts: list[Part], margin: float = 0.0) -> list[Polyline]:
+    """Outline of each part (or of its cut-free rectangle), for a pen-up frame trace."""
+    return free_frames(parts, margin)
+
+
+def load_gcc_parts(path: Path) -> list[Part]:
+    """Parts back out of a saved job, at the same bed positions: every
+    burned path, grouped so holes stay with the outline around them."""
+    from .decode import decode
+    d = decode(Path(path).read_bytes())
+    polys, cur = [], []
+    for _pen, down, x, y in d.moves:
+        if not down:
+            if len(cur) > 1:
+                polys.append(cur)
+            cur = [(x, y)]
+        else:
+            cur.append((x, y))
+    if len(cur) > 1:
+        polys.append(cur)
+    if not polys:
+        raise ValueError(f"{Path(path).name}: no cuts in the job")
+    boxes = [geometry.bbox([pl]) for pl in polys]
+    area = [(b[2] - b[0]) * (b[3] - b[1]) for b in boxes]
+    order = sorted(range(len(polys)), key=lambda i: -area[i])
+    groups: list[list[int]] = []
+    for i in order:
+        bx = boxes[i]
+        for g in groups:
+            ob = boxes[g[0]]
+            if ob[0] <= bx[0] and ob[1] <= bx[1] and bx[2] <= ob[2] and bx[3] <= ob[3]:
+                g.append(i)
+                break
+        else:
+            groups.append([i])
+    stem = Path(path).stem
+    parts = []
+    for n, g in enumerate(sorted(groups, key=lambda g: (boxes[g[0]][0], boxes[g[0]][1])), 1):
+        pls = [polys[i] for i in g]
+        x0, y0, _, _ = geometry.bbox(pls)
+        p = Part(f"{stem}-{n}", {"#ff0000": pls})
+        p.x, p.y = x0, y0
+        parts.append(p)
+    return parts
+
