@@ -63,6 +63,8 @@ OP_COLOUR = {"cut": QColor(theme.DANGER), "score": QColor(theme.LIVE),
 MODES = ["cut", "score", "colour", ENGRAVE]     # the Lines box, in its order
 SETTINGS = ("SRM-CAM", "co2-laser")
 HEAD_POLL_MS = 250
+PAN_ROOM = 400.0                     # mm round the bed the view can pan into
+ZOOM_MIN, ZOOM_MAX = 0.2, 200.0      # pixels per mm
 JOG_COLLECT_MS = 700
 
 
@@ -235,6 +237,8 @@ class BedView(QGraphicsView):
     point_requested = Signal(float, float)
     move_requested = Signal(float, float)
 
+    zoom_changed = Signal(float)
+
     def __init__(self, scene):
         super().__init__(scene)
         self.setRenderHint(QPainter.Antialiasing)
@@ -244,10 +248,106 @@ class BedView(QGraphicsView):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setFrameShape(QFrame.NoFrame)
+        # room round the bed to pan into once zoomed in
+        self.setSceneRect(QRectF(-PAN_ROOM, -PAN_ROOM, BED_W + 2 * PAN_ROOM, BED_H + 2 * PAN_ROOM))
+        self.fit_mode = True        # refit on resize until the user zooms
+        self._pan_from = None       # where a middle / Space drag started
+        self.space_down = False
+
+    # ---------- zoom & pan ----------
+    def fit(self):
+        """The whole bed in view; it stays fitted as the window resizes."""
+        self.fit_mode = True
+        self.fitInView(QRectF(-15, -15, BED_W + 30, BED_H + 30), Qt.KeepAspectRatio)
+        self.zoom_changed.emit(self.zoom())
+
+    def fit_zoom(self) -> float:
+        """Pixels per mm with the whole bed in view (100 %)."""
+        vp = self.viewport().rect()
+        return max(1e-6, min(vp.width() / (BED_W + 30), vp.height() / (BED_H + 30)))
+
+    def zoom(self) -> float:
+        """Pixels per mm."""
+        return self.transform().m11()
+
+    def zoom_by(self, factor: float, anchor=None):
+        """Zoom by ``factor`` keeping the scene point under ``anchor`` (view
+        pixels; the centre when None) where it is."""
+        z = self.zoom()
+        factor = min(max(factor, ZOOM_MIN / z), ZOOM_MAX / z)
+        if abs(factor - 1) < 1e-9:
+            return
+        if anchor is None:
+            anchor = self.viewport().rect().center()
+        before = self.mapToScene(anchor)
+        self.fit_mode = False
+        self.scale(factor, factor)
+        now = self.mapFromScene(before)          # the anchored point has slid: slide it back
+        self.pan_by(now.x() - anchor.x(), now.y() - anchor.y())
+        self.zoom_changed.emit(self.zoom())
+
+    def pan_by(self, dx_px: float, dy_px: float):
+        h, v = self.horizontalScrollBar(), self.verticalScrollBar()
+        h.setValue(round(h.value() + dx_px))
+        v.setValue(round(v.value() + dy_px))
+
+    def wheelEvent(self, e):
+        dy = e.angleDelta().y() or e.angleDelta().x()
+        if not dy:
+            return
+        self.zoom_by(1.0015 ** dy, e.position().toPoint())
+        e.accept()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        self.fitInView(QRectF(-15, -15, BED_W + 30, BED_H + 30), Qt.KeepAspectRatio)
+        if self.fit_mode:
+            self.fit()
+
+    def _panning(self, e) -> bool:
+        return e.button() == Qt.MiddleButton or (
+            e.button() == Qt.LeftButton and self.space_down)
+
+    def mousePressEvent(self, e):
+        if self._panning(e):
+            self._pan_from = e.position()
+            self.viewport().setCursor(Qt.ClosedHandCursor)
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._pan_from is not None:
+            d = e.position() - self._pan_from
+            self._pan_from = e.position()
+            self.fit_mode = False
+            self.pan_by(-d.x(), -d.y())
+            e.accept()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if self._pan_from is not None:
+            self._pan_from = None
+            self.viewport().setCursor(Qt.OpenHandCursor if self.space_down else Qt.ArrowCursor)
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Space and not e.isAutoRepeat():
+            self.space_down = True
+            self.viewport().setCursor(Qt.OpenHandCursor)
+            e.accept()
+            return
+        super().keyPressEvent(e)
+
+    def keyReleaseEvent(self, e):
+        if e.key() == Qt.Key_Space and not e.isAutoRepeat():
+            self.space_down = False
+            self.viewport().setCursor(Qt.ArrowCursor)
+            e.accept()
+            return
+        super().keyReleaseEvent(e)
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():
@@ -562,9 +662,27 @@ class Co2Page(QWidget):
         rv.addWidget(scroll, 1)
         rv.addLayout(foot)
         right.setFixedWidth(400)
+        # above the bed: the tools bar (drawing tools, zoom)
+        self.toolbar = QHBoxLayout()
+        self.toolbar.setSpacing(4)
+        self.toolbar.addStretch(1)
+        self.zoom_label = QLabel("")
+        self.zoom_label.setStyleSheet(f"color: {theme.TEXT_3}")
+        self.toolbar.addWidget(self.zoom_label)
+        self.fit_btn = QPushButton("Fit")
+        self.fit_btn.setToolTip("Show the whole bed (F). Wheel zooms about the mouse; drag "
+                                "with the middle button, or hold Space and drag, to pan.")
+        self.fit_btn.clicked.connect(self.view.fit)
+        self.toolbar.addWidget(self.fit_btn)
+        self.view.zoom_changed.connect(
+            lambda z: self.zoom_label.setText(f"{z / self.view.fit_zoom() * 100:.0f} %"))
+        left = QVBoxLayout()
+        left.setContentsMargins(0, 0, 0, 0)
+        left.addLayout(self.toolbar)
+        left.addWidget(self.view, 1)
         h = QHBoxLayout(self)
         h.setContentsMargins(6, 6, 6, 6)
-        h.addWidget(self.view, 1)
+        h.addLayout(left, 1)
         h.addWidget(right)
 
         # Arrow keys jog the head (Shift = 10x the step), collected into one
@@ -576,7 +694,8 @@ class Co2Page(QWidget):
                 a.setShortcutContext(Qt.WidgetWithChildrenShortcut)
                 a.triggered.connect(lambda _=False, dx=dx * k, dy=dy * k: self.jog(dx, dy))
                 self.addAction(a)
-        for key, fn in ((QKeySequence.Delete, self.delete), (QKeySequence("R"), self.rotate)):
+        for key, fn in ((QKeySequence.Delete, self.delete), (QKeySequence("R"), self.rotate),
+                        (QKeySequence("F"), self.view.fit)):
             a = QAction(self)
             a.setShortcut(key)
             a.setShortcutContext(Qt.WidgetWithChildrenShortcut)

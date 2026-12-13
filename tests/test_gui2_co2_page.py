@@ -441,3 +441,26 @@ def test_hidden_page_waits_until_shown(app, laser):
     app.processEvents()
     assert len(p.items) == 1
     p.close()
+
+
+# ------------------------------------------------------------ zoom & pan
+def test_wheel_zoom_about_the_cursor_and_fit(app):
+    from PySide6.QtCore import QPoint
+    p = page(app)
+    v = p.view
+    assert v.fit_mode
+    z0 = v.zoom()
+    spot = QPoint(200, 150)
+    before = v.mapToScene(spot)
+    v.zoom_by(3, spot)
+    assert not v.fit_mode and abs(v.zoom() / z0 - 3) < 0.01
+    after = v.mapToScene(spot)
+    assert abs(after.x() - before.x()) < 1 and abs(after.y() - before.y()) < 1
+    p.resize(1300, 850)                            # zoomed: a resize keeps the zoom
+    app.processEvents()
+    assert abs(v.zoom() / z0 - 3) < 0.01
+    v.pan_by(50, 0)
+    assert v.mapToScene(spot).x() > after.x()
+    p.fit_btn.click()
+    assert v.fit_mode and "100 %" in p.zoom_label.text()
+    p.close()
