@@ -505,3 +505,149 @@ def test_ctrl_z_on_the_page(app):
     QTest.keyClick(p.view, Qt.Key_Y, Qt.ControlModifier)
     assert len(p.items) == 1
     p.close()
+
+
+# ------------------------------------------------------------ drawing
+def _drag(view, a, b, mod=None):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    mod = mod or Qt.NoModifier
+    pa, pb = view.mapFromScene(*a), view.mapFromScene(*b)
+    QTest.mousePress(view.viewport(), Qt.LeftButton, mod, pa)
+    QTest.mouseMove(view.viewport(), pb)
+    QTest.mouseRelease(view.viewport(), Qt.LeftButton, mod, pb)
+
+
+def test_drag_out_a_rectangle(app):
+    p = page(app)
+    p.pick_tool("rect")
+    assert p.tool_buttons["rect"].isChecked()
+    _drag(p.view, (100, 100), (140, 120))
+    assert len(p.items) == 1
+    part = p.items[0].part
+    assert part.params["kind"] == "rect" and part.mode == "cut"
+    w, h = part.size()
+    assert abs(w - 40) < 1.5 and abs(h - 20) < 1.5          # snapped to 1 mm
+    assert abs(part.x - 100) < 1.5 and abs(part.y - 100) < 1.5
+    assert p.view.tool is None and p.tool_buttons["select"].isChecked()
+    assert p.items[0].isSelected()
+    p.do_undo()
+    assert p.items == []
+    p.close()
+
+
+def test_shift_drag_makes_a_circle(app):
+    from PySide6.QtCore import Qt
+    p = page(app)
+    p.pick_tool("ellipse")
+    _drag(p.view, (100, 100), (140, 120), Qt.ShiftModifier)
+    w, h = p.items[0].part.size()
+    assert abs(w - h) < 0.01 and w > 35
+    p.close()
+
+
+def test_click_types_the_size_and_edit_shape_changes_it(app, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from gerber2rml.gui2 import co2_dialogs
+    monkeypatch.setattr(co2_dialogs, "ask_shape",
+                        lambda _w, prm: dict(prm, w=30.0, h=12.0, r=4.0))
+    p = page(app)
+    p.pick_tool("rounded")
+    QTest.mouseClick(p.view.viewport(), Qt.LeftButton, Qt.NoModifier,
+                     p.view.mapFromScene(200, 200))
+    part = p.items[0].part
+    assert part.params == {"kind": "rounded", "w": 30.0, "h": 12.0, "r": 4.0}
+    assert abs(part.size()[0] - 30) < 1e-6
+    monkeypatch.setattr(co2_dialogs, "ask_shape", lambda _w, prm: dict(prm, w=50.0))
+    assert p.shape_btn.isEnabled()
+    p.edit_shape()
+    assert abs(p.items[0].part.size()[0] - 50) < 1e-6
+    p.do_undo()
+    assert abs(p.items[0].part.size()[0] - 30) < 1e-6
+    p.close()
+
+
+def test_line_tool_clicks_points_double_click_ends(app):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    p = page(app)
+    p.pick_tool("line")
+    vp = p.view.viewport()
+    for pt in ((50, 50), (90, 50)):
+        QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, p.view.mapFromScene(*pt))
+    last = p.view.mapFromScene(90, 80)
+    QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, last)
+    QTest.mouseDClick(vp, Qt.LeftButton, Qt.NoModifier, last)
+    assert len(p.items) == 1
+    (pl,) = p.items[0].part.raw["#ff0000"]
+    assert len(pl) == 3 and pl[0] != pl[-1]                  # open
+    p.close()
+
+
+# ------------------------------------------------------------ editing lines
+def test_delete_one_side_of_a_drawn_rectangle(app):
+    p = page(app)
+    part = p.add_drawn({"kind": "rect", "w": 40, "h": 20}, (100, 100))
+    item = p.items[0]
+    p.edit_lines(item)
+    tool = p.view.tool
+    assert isinstance(tool, co2_page.EditTool)
+    # click the right side, half way down
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    QTest.mouseClick(p.view.viewport(), Qt.LeftButton, Qt.NoModifier,
+                     p.view.mapFromScene(140, 110))
+    assert len(tool.lines) == 1
+    p.delete()                                   # the Delete key's action
+    (pl,) = part.raw["#ff0000"]
+    assert len(pl) == 4 and pl[0] != pl[-1]      # three sides, open
+    assert part.params is None                   # no longer "a rectangle"
+    assert (round(part.x, 6), round(part.y, 6)) == (100, 100)   # stays put
+    assert p.build() is not None                 # an open path still cuts
+    p.do_undo()
+    assert len(p.items[0].part.raw["#ff0000"][0]) == 5
+    p.close()
+
+
+def test_shift_delete_drops_a_whole_path(app):
+    p = page(app)
+    part = Part("two", {"#ff0000": [rect(0, 0, 20, 20), rect(5, 5, 8, 8)]})
+    p.add_parts([part])
+    item = p.items[0]
+    p.edit_lines(item)
+    tool = p.view.tool
+    tool.lines = [("#ff0000", 1, 0)]                 # a side of the small square
+    tool.delete(whole=True)
+    assert p.items[0].part.raw == {"#ff0000": [rect(0, 0, 20, 20)]}
+    p.close()
+
+
+def test_engraved_part_with_an_opened_shape_says_so(app):
+    p = page(app)
+    p.add_text("O", 10)
+    item = p.items[0]
+    p.edit_lines(item)
+    p.view.tool.lines = [("engrave", 0, 0)]
+    p.view.tool.delete()
+    assert "open lines" in p.notes.text()
+    p.close()
+
+
+def test_drag_a_corner(app):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    p = page(app)
+    p.view.zoom_by(4, p.view.mapFromScene(110, 110))
+    p.add_drawn({"kind": "rect", "w": 20, "h": 20}, (100, 100))
+    p.edit_lines(p.items[0])
+    vp = p.view.viewport()
+    QTest.mousePress(vp, Qt.LeftButton, Qt.NoModifier, p.view.mapFromScene(120, 120))
+    QTest.mouseMove(vp, p.view.mapFromScene(125, 130))
+    QTest.mouseRelease(vp, Qt.LeftButton, Qt.NoModifier, p.view.mapFromScene(125, 130))
+    w, h = p.items[0].part.size()
+    assert (round(w), round(h)) == (25, 30)
+    assert (round(p.items[0].part.x), round(p.items[0].part.y)) == (100, 100)
+    p.do_undo()
+    assert [round(v) for v in p.items[0].part.size()] == [20, 20]
+    p.close()

@@ -37,6 +37,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QPointF, QRectF, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QKeySequence, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
+    QButtonGroup, QToolButton,
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGraphicsItem,
     QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView,
     QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QMenu, QPushButton,
@@ -45,7 +46,10 @@ from PySide6.QtWidgets import (
 
 from gerber2rml.engine.gcc_spirit import BED_MM, device, materials
 from gerber2rml import platform as plat
-from gerber2rml.gui2 import dialogs, theme
+from gerber2rml.engine.gcc_spirit import shapes
+from gerber2rml.gui2 import co2_dialogs, dialogs, theme
+from gerber2rml.gui2.vcanvas.tools import DrawTool, EditTool
+from gerber2rml.gui2.vcanvas.view import CanvasView
 from gerber2rml.gui2.undo import PlacementUndo, install as install_undo
 from gerber2rml.engine.gcc_spirit.job import (
     PenSetting, build_move_job, build_travel_job, point_paths)
@@ -64,8 +68,21 @@ OP_COLOUR = {"cut": QColor(theme.DANGER), "score": QColor(theme.LIVE),
 MODES = ["cut", "score", "colour", ENGRAVE]     # the Lines box, in its order
 SETTINGS = ("SRM-CAM", "co2-laser")
 HEAD_POLL_MS = 250
+# the tools above the bed: key, button words, shortcut, tooltip
+TOOLS = [
+    ("select", "Select", "V", "Pick and drag parts; drag on the empty bed to pick several"),
+    ("rect", "Rectangle", "R", "Drag out a rectangle (Shift: a square); click to type its size"),
+    ("rounded", "Rounded", "U", "Drag out a rounded rectangle; the corner radius is beside the tools"),
+    ("ellipse", "Circle", "O", "Drag out an ellipse (Shift: a circle); click to type its size"),
+    ("polygon", "Polygon", "P", "Drag out a regular polygon; the number of sides is beside the tools"),
+    ("slot", "Slot", "S", "Drag out a slot (a rectangle with round ends)"),
+    ("line", "Line", "L", "Click point after point; double-click or Enter ends the line. "
+                          "Drag for one straight line"),
+    ("edit", "Edit lines", "E", "Pick lines or corners of the selected part: Delete removes "
+                                "them (one side of a rectangle, say); Shift+Delete the whole "
+                                "path; drag a corner to move it. Double-click a part also edits it"),
+]
 PAN_ROOM = 400.0                     # mm round the bed the view can pan into
-ZOOM_MIN, ZOOM_MAX = 0.2, 200.0      # pixels per mm
 JOG_COLLECT_MS = 700
 
 
@@ -241,122 +258,15 @@ class PartItem(QGraphicsPathItem):
         return super().itemChange(change, value)
 
 
-class BedView(QGraphicsView):
+class BedView(CanvasView):
+    """The CO2 bed: the canvas, plus dropped files and the head's menu."""
     files_dropped = Signal(list)
     point_requested = Signal(float, float)
     move_requested = Signal(float, float)
 
-    zoom_changed = Signal(float)
-
     def __init__(self, scene):
-        super().__init__(scene)
-        self.setRenderHint(QPainter.Antialiasing)
-        self.setDragMode(QGraphicsView.RubberBandDrag)
+        super().__init__(scene, QRectF(-15, -15, BED_W + 30, BED_H + 30), PAN_ROOM)
         self.setAcceptDrops(True)
-        self.setBackgroundBrush(QColor(theme.INK))
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setFrameShape(QFrame.NoFrame)
-        # room round the bed to pan into once zoomed in
-        self.setSceneRect(QRectF(-PAN_ROOM, -PAN_ROOM, BED_W + 2 * PAN_ROOM, BED_H + 2 * PAN_ROOM))
-        self.fit_mode = True        # refit on resize until the user zooms
-        self._pan_from = None       # where a middle / Space drag started
-        self.space_down = False
-
-    # ---------- zoom & pan ----------
-    def fit(self):
-        """The whole bed in view; it stays fitted as the window resizes."""
-        self.fit_mode = True
-        self.fitInView(QRectF(-15, -15, BED_W + 30, BED_H + 30), Qt.KeepAspectRatio)
-        self.zoom_changed.emit(self.zoom())
-
-    def fit_zoom(self) -> float:
-        """Pixels per mm with the whole bed in view (100 %)."""
-        vp = self.viewport().rect()
-        return max(1e-6, min(vp.width() / (BED_W + 30), vp.height() / (BED_H + 30)))
-
-    def zoom(self) -> float:
-        """Pixels per mm."""
-        return self.transform().m11()
-
-    def zoom_by(self, factor: float, anchor=None):
-        """Zoom by ``factor`` keeping the scene point under ``anchor`` (view
-        pixels; the centre when None) where it is."""
-        z = self.zoom()
-        factor = min(max(factor, ZOOM_MIN / z), ZOOM_MAX / z)
-        if abs(factor - 1) < 1e-9:
-            return
-        if anchor is None:
-            anchor = self.viewport().rect().center()
-        before = self.mapToScene(anchor)
-        self.fit_mode = False
-        self.scale(factor, factor)
-        now = self.mapFromScene(before)          # the anchored point has slid: slide it back
-        self.pan_by(now.x() - anchor.x(), now.y() - anchor.y())
-        self.zoom_changed.emit(self.zoom())
-
-    def pan_by(self, dx_px: float, dy_px: float):
-        h, v = self.horizontalScrollBar(), self.verticalScrollBar()
-        h.setValue(round(h.value() + dx_px))
-        v.setValue(round(v.value() + dy_px))
-
-    def wheelEvent(self, e):
-        dy = e.angleDelta().y() or e.angleDelta().x()
-        if not dy:
-            return
-        self.zoom_by(1.0015 ** dy, e.position().toPoint())
-        e.accept()
-
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
-        if self.fit_mode:
-            self.fit()
-
-    def _panning(self, e) -> bool:
-        return e.button() == Qt.MiddleButton or (
-            e.button() == Qt.LeftButton and self.space_down)
-
-    def mousePressEvent(self, e):
-        if self._panning(e):
-            self._pan_from = e.position()
-            self.viewport().setCursor(Qt.ClosedHandCursor)
-            e.accept()
-            return
-        super().mousePressEvent(e)
-
-    def mouseMoveEvent(self, e):
-        if self._pan_from is not None:
-            d = e.position() - self._pan_from
-            self._pan_from = e.position()
-            self.fit_mode = False
-            self.pan_by(-d.x(), -d.y())
-            e.accept()
-            return
-        super().mouseMoveEvent(e)
-
-    def mouseReleaseEvent(self, e):
-        if self._pan_from is not None:
-            self._pan_from = None
-            self.viewport().setCursor(Qt.OpenHandCursor if self.space_down else Qt.ArrowCursor)
-            e.accept()
-            return
-        super().mouseReleaseEvent(e)
-
-    def keyPressEvent(self, e):
-        if e.key() == Qt.Key_Space and not e.isAutoRepeat():
-            self.space_down = True
-            self.viewport().setCursor(Qt.OpenHandCursor)
-            e.accept()
-            return
-        super().keyPressEvent(e)
-
-    def keyReleaseEvent(self, e):
-        if e.key() == Qt.Key_Space and not e.isAutoRepeat():
-            self.space_down = False
-            self.viewport().setCursor(Qt.ArrowCursor)
-            e.accept()
-            return
-        super().keyReleaseEvent(e)
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():
@@ -381,10 +291,21 @@ class BedView(QGraphicsView):
         elif got is a:
             self.point_requested.emit(x, y)
 
+    part_double_clicked = Signal(object)
+
     def mouseDoubleClickEvent(self, e):
-        """Double-click on the empty bed: send the head there (parts keep their double-click)."""
+        """Double-click on the empty bed: send the head there; on a part: edit its lines."""
         p = self.mapToScene(e.position().toPoint())
+        if self.tool is not None and self.tool.double_click(p, e):
+            e.accept()
+            return
         it = self.itemAt(e.position().toPoint())
+        while it is not None and it.parentItem() is not None:
+            it = it.parentItem()
+        if isinstance(it, PartItem):
+            self.part_double_clicked.emit(it)
+            e.accept()
+            return
         on_part = it is not None and bool(
             it.flags() & QGraphicsItem.ItemIsSelectable
             or (it.parentItem() and it.parentItem().flags() & QGraphicsItem.ItemIsSelectable))
@@ -494,6 +415,17 @@ class Co2Page(QWidget):
         f.addRow("X (from left)", self.sx)
         f.addRow("Y (from back)", self.sy)
         f.addRow(self.rot_btn)
+        self.shape_btn = QPushButton("Edit shape…")
+        self.shape_btn.setToolTip("Change a drawn shape's size, corner radius or sides")
+        self.shape_btn.clicked.connect(self.edit_shape)
+        self.lines_btn = QPushButton("Edit lines")
+        self.lines_btn.setToolTip("Pick lines or corners of this part to delete or move (E, or "
+                                  "double-click the part)")
+        self.lines_btn.clicked.connect(lambda: self.pick_tool("edit"))
+        row = QHBoxLayout()
+        row.addWidget(self.shape_btn)
+        row.addWidget(self.lines_btn)
+        f.addRow(row)
         f.addRow("Lines", self.mode)
         side.addWidget(g)
 
@@ -681,6 +613,39 @@ class Co2Page(QWidget):
         self.redo_btn = QPushButton("Redo")
         self.redo_btn.setToolTip("Redo (Ctrl+Shift+Z or Ctrl+Y)")
         self.redo_btn.clicked.connect(self.do_redo)
+        self.tool_buttons = {}
+        self.tool_group = QButtonGroup(self)
+        self.tool_group.setExclusive(True)
+        for key, text, sc, tip in TOOLS:
+            b = QToolButton()
+            b.setText(text)
+            b.setCheckable(True)
+            b.setToolTip(f"{tip}  ({sc})")
+            b.clicked.connect(lambda _=False, k=key: self.pick_tool(k))
+            self.tool_group.addButton(b)
+            self.tool_buttons[key] = b
+            self.toolbar.addWidget(b)
+            a = QAction(self)
+            a.setShortcut(QKeySequence(sc))
+            a.setShortcutContext(Qt.WidgetWithChildrenShortcut)
+            a.triggered.connect(lambda _=False, k=key: self.pick_tool(k))
+            self.addAction(a)
+        self.tool_buttons["select"].setChecked(True)
+        self.radius_spin = QDoubleSpinBox()
+        self.radius_spin.setRange(0, 200)
+        self.radius_spin.setValue(3)
+        self.radius_spin.setPrefix("r ")
+        self.radius_spin.setSuffix(" mm")
+        self.radius_spin.setToolTip("Corner radius of the next rounded rectangle")
+        self.sides_spin = QSpinBox()
+        self.sides_spin.setRange(3, 64)
+        self.sides_spin.setValue(6)
+        self.sides_spin.setSuffix(" sides")
+        self.sides_spin.setToolTip("Corners of the next polygon")
+        for w in (self.radius_spin, self.sides_spin):
+            w.setVisible(False)
+            self.toolbar.addWidget(w)
+        self.toolbar.addSpacing(12)
         self.toolbar.addWidget(self.undo_btn)
         self.toolbar.addWidget(self.redo_btn)
         self.toolbar.addStretch(1)
@@ -692,6 +657,7 @@ class Co2Page(QWidget):
                                 "with the middle button, or hold Space and drag, to pan.")
         self.fit_btn.clicked.connect(self.view.fit)
         self.toolbar.addWidget(self.fit_btn)
+        self.view.part_double_clicked.connect(self.edit_lines)
         self.view.zoom_changed.connect(
             lambda z: self.zoom_label.setText(f"{z / self.view.fit_zoom() * 100:.0f} %"))
         left = QVBoxLayout()
@@ -712,8 +678,9 @@ class Co2Page(QWidget):
                 a.setShortcutContext(Qt.WidgetWithChildrenShortcut)
                 a.triggered.connect(lambda _=False, dx=dx * k, dy=dy * k: self.jog(dx, dy))
                 self.addAction(a)
-        for key, fn in ((QKeySequence.Delete, self.delete), (QKeySequence("R"), self.rotate),
-                        (QKeySequence("F"), self.view.fit)):
+        for key, fn in ((QKeySequence.Delete, self.delete), (QKeySequence("Ctrl+R"), self.rotate),
+                        (QKeySequence("F"), self.view.fit),
+                        (QKeySequence("T"), lambda: self.add_text())):
             a = QAction(self)
             a.setShortcut(key)
             a.setShortcutContext(Qt.WidgetWithChildrenShortcut)
@@ -960,6 +927,8 @@ class Co2Page(QWidget):
         for w in (self.sx, self.sy, self.mode):
             w.setEnabled(enabled)
         self.rot_btn.setEnabled(bool(sel))
+        self.shape_btn.setEnabled(enabled and bool(sel[0].part.params))
+        self.lines_btn.setEnabled(enabled)
         if not enabled:
             self.sel_name.setText(f"{len(sel)} selected" if sel else "– (click a part)")
             self.sel_size.setText("")
@@ -1024,6 +993,9 @@ class Co2Page(QWidget):
         self.check()
 
     def delete(self):
+        if isinstance(self.view.tool, EditTool):
+            self.view.tool.delete()
+            return
         if self.selected():
             self.remember()
         for it in self.selected():
@@ -1050,6 +1022,146 @@ class Co2Page(QWidget):
             it.setPos(it.part.x, it.part.y)
         self.check()
 
+    # ---------- drawing and line editing ----------
+    def pick_tool(self, key: str):
+        if key == "select":
+            self.set_tool(None)
+        elif key == "edit":
+            sel = self.selected()
+            if len(sel) != 1:
+                self.show_notes("Select one part first, then Edit lines (or double-click "
+                                "the part).", warn=True)
+                self.set_tool(None)
+                return
+            self.edit_lines(sel[0])
+        else:
+            self.set_tool(DrawTool(self, key))
+
+    def set_tool(self, tool):
+        old = self.view.tool
+        if old is not None:
+            old.finish()
+        self.view.tool = tool
+        key = ("select" if tool is None else "edit" if isinstance(tool, EditTool)
+               else tool.kind)
+        if key in self.tool_buttons:
+            self.tool_buttons[key].setChecked(True)
+        self.radius_spin.setVisible(key == "rounded")
+        self.sides_spin.setVisible(key == "polygon")
+        self.view.setDragMode(QGraphicsView.RubberBandDrag if tool is None
+                              else QGraphicsView.NoDrag)
+        self.view.viewport().setCursor(self.view._rest_cursor())
+        if tool is None and isinstance(old, EditTool):
+            self.show_notes("")
+        if isinstance(tool, DrawTool):
+            self.show_notes("Drag on the bed to draw; click once to type the size. "
+                            "Esc: back to Select.")
+
+    def corner_radius(self) -> float:
+        return self.radius_spin.value()
+
+    def polygon_sides(self) -> int:
+        return self.sides_spin.value()
+
+    def snap_point(self, x: float, y: float) -> tuple[float, float]:
+        """A point drawn on the bed, on the snap grid."""
+        g = self.snap_mm()
+        if g > 0:
+            x, y = round(x / g) * g, round(y / g) * g
+        return x, y
+
+    def draw_typed(self, kind: str, at):
+        params = {"kind": kind, "w": 20.0, "h": 20.0}
+        if kind == "rounded":
+            params["r"] = self.corner_radius()
+        if kind == "polygon":
+            params["sides"] = self.polygon_sides()
+        got = co2_dialogs.ask_shape(self, params)
+        if got is not None:
+            self.add_drawn(got, at)
+
+    def add_drawn(self, params: dict, at) -> Part:
+        """A drawn shape on the bed with its top-left at ``at``: cut, keeping
+        its recipe so it can be edited later."""
+        label = shapes.KINDS[params["kind"]][0].split(" /")[0]
+        n = 1 + sum(1 for it in self.items if (it.part.params or {}).get("kind") == params["kind"])
+        part = Part(f"{label} {n}", shapes.shape_raw(params), mode="cut", params=params)
+        part.x, part.y = at
+        self.remember()
+        self._add_item(part)
+        self.set_tool(None)
+        self.scene.clearSelection()
+        self.items[-1].setSelected(True)
+        self.items[-1].setPos(part.x, part.y)           # onto the bed if drawn off it
+        self.check()
+        return part
+
+    def edit_shape(self):
+        """Change a drawn shape's numbers (Edit shape…)."""
+        sel = self.selected()
+        if len(sel) != 1 or not sel[0].part.params:
+            return
+        it = sel[0]
+        got = co2_dialogs.ask_shape(self, it.part.params)
+        if got is None:
+            return
+        self.remember()
+        it.part.params = got
+        it.part.set_raw(shapes.shape_raw(got))
+        it.rebuild()
+        it.setPos(it.part.x, it.part.y)
+        self.on_selection()
+        self.check()
+
+    def edit_lines(self, item):
+        """Line editing on ``item``: pick lines and corners to delete or move."""
+        if item not in self.items:
+            return
+        self.scene.clearSelection()
+        item.setSelected(True)
+        self.set_tool(EditTool(self, item))
+        self.show_notes("Editing lines of " + item.part.name + ": click a line to pick it "
+                        "(Shift+click: more), Delete removes it, Shift+Delete the whole path. "
+                        "Drag a corner to move it. Esc when done.")
+
+    def on_edit_picks(self, tool):
+        n = len(tool.lines)
+        if n or tool.node is not None:
+            what = f"{n} line piece(s)" if n else "a corner"
+            self.show_notes(f"Picked {what} of {tool.item.part.name}: Delete removes "
+                            f"{'them' if n else 'it'}, Shift+Delete the whole path. Esc: done.")
+
+    def edit_raw(self, item, raw: dict, remember: bool = True, keep_place: bool = True):
+        """Give ``item``'s part a new drawing. The lines left stay where they
+        are on the bed (the part's box may shrink round them)."""
+        part = item.part
+        if remember:
+            self.remember()
+        if not raw:
+            self.set_tool(None)
+            self.scene.removeItem(item)
+            self.items.remove(item)
+            self.on_selection()
+            self.check()
+            return
+        fwd_old, _ = part.transform()
+        o_old = fwd_old((0.0, 0.0))
+        part.set_raw(raw)
+        part.params = None                  # no longer the shape it was drawn as
+        if keep_place:
+            fwd_new, _ = part.transform()
+            o_new = fwd_new((0.0, 0.0))
+            part.x += o_old[0] - o_new[0]
+            part.y += o_old[1] - o_new[1]
+        item.rebuild()
+        item.setPos(part.x, part.y)
+        if part.mode == ENGRAVE and shapes.open_paths(part.raw):
+            self.show_notes(f"{part.name} now has open lines: they enclose nothing, so they "
+                            "are not engraved. Set its Lines to Cut or Score to burn them.",
+                            warn=True)
+        self.on_selection()
+        self.check()
+
     # ---------- undo ----------
     def snapshot(self) -> tuple:
         """The parts as they are: copies sharing the drawings."""
@@ -1060,6 +1172,7 @@ class Co2Page(QWidget):
         self.undo.push(self.snapshot(), merge=merge)
 
     def restore(self, snap):
+        self.set_tool(None)
         self.undo.restoring = True
         try:
             for it in self.items:
