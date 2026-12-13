@@ -97,3 +97,50 @@ def test_windows_leaves_the_co2_laser_to_gccs_driver():
     from gerber2rml import platform as plat
     assert plat.co2_laser_owned_by_vendor_driver("win32")
     assert not plat.co2_laser_owned_by_vendor_driver("linux")
+
+
+# ------------------------------------------------------------ sides and shrink
+def both_sides(tmp_path):
+    """The wroom coupon with its bottom paste copied to the top too."""
+    import shutil
+    d = tmp_path / "both"
+    shutil.copytree(WROOM, d)
+    (d / "wroom_coupon-F_Paste.gtp").write_bytes((d / "wroom_coupon-B_Paste.gbp").read_bytes())
+    return d
+
+
+def test_paste_sides_reads_the_openings(tmp_path):
+    from gerber2rml.engine.gcc_spirit.board import paste_sides
+    assert paste_sides(WROOM) == ["bottom"]          # F.Paste is there but empty
+    assert paste_sides(both_sides(tmp_path)) == ["top", "bottom"]
+    pre = Path(__file__).parent.parent / "examples" / "preload_example"
+    if pre.exists():
+        assert paste_sides(pre) == []                 # both layers plotted, both empty
+
+
+def test_top_and_bottom_stencils(tmp_path):
+    d = both_sides(tmp_path)
+    top, notes_t = stencil_part(d, side="top")
+    bot, notes_b = stencil_part(d, side="bottom")
+    assert "top side" in notes_t[0] and "mirrored" not in notes_t[0]
+    assert "(mirrored)" in notes_b[0]
+    assert top.params["side"] == "top" and bot.params["side"] == "bottom"
+    # mirror images of each other
+    xs_t = sorted(round(p[0], 3) for pl in top.raw[CUT] for p in pl)
+    w = top.size()[0]
+    xs_b = sorted(round(w - p[0], 3) for pl in bot.raw[CUT] for p in pl)
+    assert xs_t == xs_b
+
+
+def test_shrunk_openings():
+    from shapely.geometry import Polygon
+    full, _ = stencil_part(WROOM)
+    small, notes = stencil_part(WROOM, shrink_pct=20)
+    area = lambda part: sum(Polygon(pl).area for pl in part.raw[CUT])
+    assert abs(area(small) / area(full) - 0.64) < 0.01     # 0.8 x 0.8
+    assert "shrunk by 20 %" in notes[-1]
+    mm, _ = stencil_part(WROOM, shrink_mm=0.05)
+    assert area(full) > area(mm) > area(small) * 0.5
+    gone, notes = stencil_part(WROOM, shrink_mm=5)
+    assert CUT not in gone.raw or not gone.raw[CUT]
+    assert "shrank away" in notes[-1]
