@@ -57,7 +57,8 @@ from gerber2rml.engine.gcc_spirit.job import (
     PenSetting, build_move_job, build_travel_job, point_paths)
 from gerber2rml.engine.gcc_spirit.layout import (
     ENGRAVE, GUIDE, VECTOR_OPS, Part, arrange, frame_paths, load_gcc_parts, load_part,
-    make_job)
+    make_job, plan_layers)
+from gerber2rml.engine.gcc_spirit import estimate
 from gerber2rml.engine.gcc_spirit.raster import DEFAULT_ENGRAVE, engrave_box, engrave_job
 
 BED_W, BED_H = BED_MM
@@ -175,9 +176,6 @@ class PartItem(QGraphicsPathItem):
         self.children_paths = []
         self.setFlags(QGraphicsItem.ItemIsMovable | QGraphicsItem.ItemIsSelectable
                       | QGraphicsItem.ItemSendsGeometryChanges)
-        self.label = QGraphicsSimpleTextItem(part.name, self)
-        self.label.setBrush(QColor(theme.TEXT_3))
-        self.label.setScale(0.35)
         self.rebuild()
         self.setPos(part.x, part.y)
 
@@ -213,7 +211,7 @@ class PartItem(QGraphicsPathItem):
             child.setPen(pen)
             child.setAcceptedMouseButtons(Qt.NoButton)
             self.children_paths.append(child)
-        self.label.setPos(1, 1)
+        self.setToolTip(self.part.name)      # the name: on hover, never over the artwork
         m = self.page.free_margin()
         if m > 0:
             fr = QGraphicsRectItem(-m, -m, w + 2 * m, h + 2 * m, self)
@@ -343,6 +341,7 @@ class Co2Page(QWidget):
         self.last_message = ""
         self._engraved_for = None  # parts the engraving was sent for (step 1 of 2)
         self._eng_cache = (None, None)
+        self._est_cache = (None, 0.0)
         self._auto_board = None    # the board whose stencil was put on the bed by itself
         self._drag_before = None   # the parts as they were when a drag began
         self._placing = False      # True while a part is put exactly somewhere (no snap)
@@ -1441,7 +1440,11 @@ class Co2Page(QWidget):
         have = bool(self.items)
         self.send_btn.setEnabled(have and self.node is not None and not self.sending)
         if not self.sending:
-            self.send_btn.setText(self.send_text())
+            t = estimate.words(self.estimate_seconds()) if have else ""
+            self.send_btn.setText(self.send_text() + (f"  ·  {t}" if t else ""))
+            self.send_btn.setToolTip(
+                "Rough time for the whole job, engraving and cuts (the laser's speeds "
+                "are not measured yet: see engine/gcc_spirit/estimate.py)." if t else "")
         self.save_btn.setEnabled(have)
         self.info_btn.setEnabled(self.node is not None)
         for b in self.jog_buttons:
@@ -1633,7 +1636,31 @@ class Co2Page(QWidget):
         """What the jobs are made of: changes when a part is added, moved,
         turned or set to other lines."""
         return tuple((id(it.part), round(it.part.x, 3), round(it.part.y, 3), it.part.rot,
-                      it.part.mode) for it in self.items)
+                      it.part.sx, it.part.sy, id(it.part.raw), it.part.mode,
+                      repr(it.part.pens)) for it in self.items)
+
+    def _job_args(self) -> dict:
+        return dict(passes=self.passes.value(), air=self.air.isChecked(),
+                    kerf=self.kerf.value(), spread=self.spread.isChecked(),
+                    free_margin=self.free_margin(),
+                    burn_holes=0.15 if self.burn.isChecked() else 0.0, bed=(BED_W, BED_H))
+
+    def estimate_seconds(self) -> float:
+        """Roughly how long the whole job (engraving and cuts) takes; kept
+        until the parts or the settings change."""
+        s = self.settings()
+        key = (self._signature(), tuple(sorted((k, v.power, v.speed, v.ppi) for k, v in s.items())),
+               tuple(sorted(self._job_args().items())))
+        if self._est_cache[0] == key:
+            return self._est_cache[1]
+        parts = [it.part for it in self.items]
+        try:
+            layers = plan_layers(parts, s, **self._job_args()) if parts else []
+        except Exception:               # noqa: BLE001 - a bad shape shows at build time
+            layers = []
+        t = estimate.job_seconds(layers, self.engrave_area(), s[ENGRAVE].speed)
+        self._est_cache = (key, t)
+        return t
 
     def engrave_area(self):
         """(x0, y0, x1, y1) of the bitmap the engraving would sweep, or None.
@@ -1664,11 +1691,8 @@ class Co2Page(QWidget):
                 jobs.append(("engraving", eng))
             if self.free_margin() > 0 or any(op in VECTOR_OPS for p in parts for op in p.local()):
                 jobs.append(("cuts", make_job(
-                    parts, s, self.passes.value(), name=name,
-                    autofocus=self.autofocus.isChecked(), air=self.air.isChecked(),
-                    kerf=self.kerf.value(), spread=self.spread.isChecked(),
-                    free_margin=self.free_margin(),
-                    burn_holes=0.15 if self.burn.isChecked() else 0.0, bed=(BED_W, BED_H))))
+                    parts, s, name=name, autofocus=self.autofocus.isChecked(),
+                    **self._job_args())))
         except ValueError as e:
             dialogs.report_error(self, "The job could not be built", e,
                                  "Check the parts and the laser settings.")
@@ -1741,6 +1765,9 @@ class Co2Page(QWidget):
                      "beeps), click Send again. Don't move the material in between.\n")
         elif step == "step 2 of 2":
             text += "\nThe engraving was sent first. Is it finished (the laser beeped)?\n"
+        t = estimate.words(self.estimate_seconds())
+        if t:
+            text += f"time: {t} for the whole job (rough)\n"
         if probs:
             text += "\nWarnings:\n" + "\n".join(probs) + "\n"
         text += ("\n⚠ The laser STARTS BY ITSELF as soon as the job arrives.\n"

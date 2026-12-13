@@ -256,7 +256,7 @@ def test_text_is_engraved_in_a_raster_job(app, laser, monkeypatch):
     w, h = part.size()
     assert 9 < h < 12                                  # capitals 10 mm, O overshoots a bit
     assert p.problems() == []
-    assert p.send_btn.text() == "Send to laser"        # one job only
+    assert p.send_btn.text().startswith("Send to laser")        # one job only
     jobs = p.build_jobs()
     assert [w for w, _ in jobs] == ["engraving"] and _is_raster(jobs[0][1])
     assert p.build() is None                           # no cut job
@@ -283,23 +283,23 @@ def test_engrave_then_cut_is_sent_in_two_steps(app, laser, monkeypatch):
     p = page(app)
     p.add_parts([square()])
     p.add_text("HI", 8)
-    assert p.send_btn.text() == "Send engraving (1 of 2)"
+    assert p.send_btn.text().startswith("Send engraving (1 of 2)")
     asked = []
     monkeypatch.setattr(co2_page.dialogs, "confirm",
                         lambda _w, _h, text, _l: asked.append(text) or True)
     p.send()
     assert "step 1 of 2" in asked[-1] and "click Send again" in asked[-1]
     assert len(laser.sent) == 1 and _is_raster(laser.sent[0][0])
-    assert p.send_btn.text() == "Send cuts (2 of 2)"
+    assert p.send_btn.text().startswith("Send cuts (2 of 2)")
     p.send()
     assert "step 2 of 2" in asked[-1]
     assert len(laser.sent) == 2 and decode(laser.sent[1][0]).moves
     assert not _is_raster(laser.sent[1][0])
-    assert p.send_btn.text() == "Send engraving (1 of 2)"
+    assert p.send_btn.text().startswith("Send engraving (1 of 2)")
     # moving a part after step 1 starts again from the engraving
     p.send()
     p.items[0].setPos(p.items[0].part.x + 10, p.items[0].part.y)
-    assert p.send_btn.text() == "Send engraving (1 of 2)"
+    assert p.send_btn.text().startswith("Send engraving (1 of 2)")
     p.close()
 
 
@@ -724,4 +724,26 @@ def test_drag_the_corner_handle_and_the_knob(app):
     p.handles.drag(QPointF(centre[0] - dy, centre[1] + dx), Qt.ShiftModifier)
     p.handles.drop()
     assert round(p.items[0].part.rot) == 90
+    p.close()
+
+
+def test_send_button_and_confirm_show_a_rough_time(app, laser, monkeypatch):
+    p = page(app)
+    p.add_parts([square()])
+    assert "about" in p.send_btn.text()
+    asked = []
+    monkeypatch.setattr(co2_page.dialogs, "confirm",
+                        lambda _w, _h, text, _l: asked.append(text) or False)
+    p.send()
+    assert "time: about" in asked[0]
+    p.close()
+
+
+def test_part_name_is_not_drawn_on_the_bed(app):
+    from PySide6.QtWidgets import QGraphicsSimpleTextItem
+    p = page(app)
+    p.add_parts([square("my part")])
+    it = p.items[0]
+    assert not any(isinstance(c, QGraphicsSimpleTextItem) for c in it.childItems())
+    assert it.toolTip() == "my part"
     p.close()

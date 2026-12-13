@@ -252,6 +252,17 @@ def make_job(parts: list[Part], settings: dict[str, PenSetting], passes: int = 1
     are not offset). Engrave and guide lines are not in it: an engraving is a
     raster job of its own (raster.engrave_job). Raises ValueError when there
     is nothing to cut or score."""
+    layers = plan_layers(parts, settings, passes, air=air, kerf=kerf, spread=spread,
+                         free_margin=free_margin, burn_holes=burn_holes, bed=bed)
+    return build_job(layers, name=name, autofocus=autofocus)
+
+
+def plan_layers(parts: list[Part], settings: dict[str, PenSetting], passes: int = 1,
+                air: bool = True, kerf: float = 0.0, spread: bool = False,
+                free_margin: float = 0.0, burn_holes: float = 0.0,
+                bed: tuple[float, float] = (740.0, 460.0)) -> list[Layer]:
+    """The layers make_job sends, in the order they run (score, then cut;
+    holes before outlines; the cut-free frames last)."""
     # per op: holes (cut first) and the rest (outlines, cut after the holes)
     holes_by: dict[str, list[Polyline]] = {}
     rest_by: dict[str, list[Polyline]] = {}
@@ -283,7 +294,7 @@ def make_job(parts: list[Part], settings: dict[str, PenSetting], passes: int = 1
             pls += free_frames(parts, free_margin, bed)
         if pls:
             layers.append(Layer(op, settings[op], passes=passes, air=air, polylines=pls))
-    return build_job(layers, name=name, autofocus=autofocus)
+    return layers
 
 
 def free_frames(parts: list[Part], margin: float, bed=(740.0, 460.0)) -> list[Polyline]:
