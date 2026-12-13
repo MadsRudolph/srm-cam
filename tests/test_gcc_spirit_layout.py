@@ -173,3 +173,53 @@ def test_spread_heat_applies_to_stencil_apertures():
 def test_make_job_with_nothing_refuses():
     with pytest.raises(ValueError, match="nothing to cut"):
         make_job([], S)
+
+
+# ------------------------------------------------------------ scale, turn, mirror
+def _L():
+    """An L: tells mirrored and turned apart."""
+    return Part("L", {"#ff0000": [[(0, 0), (10, 0), (10, 5), (5, 5), (5, 20), (0, 20), (0, 0)]]})
+
+
+def test_scale_to_stretches_and_keeps_the_corner():
+    p = _L()
+    p.x, p.y = 30, 40
+    p.scale_to(20, 10)
+    assert [round(v, 6) for v in p.size()] == [20, 10]
+    assert (p.x, p.y, p.sx, p.sy) == (30, 40, 2, 0.5)
+    p.rot = 90
+    p._cache.clear()
+    p.scale_to(5, 20)                     # turned: bed W is the drawing's height
+    assert [round(v, 6) for v in p.size()] == [5, 20]
+
+
+def test_scale_to_redraws_a_drawn_shape():
+    from gerber2rml.engine.gcc_spirit import shapes
+    prm = {"kind": "rounded", "w": 10, "h": 10, "r": 2}
+    p = Part("r", shapes.shape_raw(prm), params=prm)
+    p.scale_to(40, 20)
+    assert p.params == {"kind": "rounded", "w": 40, "h": 20, "r": 2}
+    assert (p.sx, p.sy) == (1, 1)
+
+
+def test_odd_angle_keeps_proportions_and_turn_keeps_the_centre():
+    p = _L()
+    p.x, p.y = 100, 100
+    c0 = p.centre()
+    p.turn_to(30)
+    assert all(abs(a - b) < 1e-9 for a, b in zip(p.centre(), c0))
+    w, h = p.size()
+    p.scale_to(2 * w, 5)
+    assert abs(p.size()[0] - 2 * w) < 1e-6 and abs(p.size()[1] - 2 * h) < 1e-6
+
+
+def test_mirror_flips_on_the_bed():
+    p = _L()
+    p.mirror("h")
+    pts = p.local()["cut"][0]
+    assert (10, 20) in [(round(x, 6), round(y, 6)) for x, y in pts]   # foot now on the right
+    assert [round(v, 6) for v in p.size()] == [10, 20]
+    q = _L()
+    q.turn_to(90)
+    q.mirror("v")
+    assert [round(v, 6) for v in q.size()] == [20, 10]

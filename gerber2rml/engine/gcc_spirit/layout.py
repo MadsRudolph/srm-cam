@@ -134,6 +134,65 @@ class Part:
         x0, y0, x1, y1 = geometry.bbox([pl for pls in self.local().values() for pl in pls])
         return x1 - x0, y1 - y0
 
+    def centre(self) -> tuple[float, float]:
+        w, h = self.size()
+        return self.x + w / 2, self.y + h / 2
+
+    def assign(self, other: "Part") -> None:
+        """Take on ``other``'s drawing, transform and place (a resize or a
+        turn worked out on a copy)."""
+        for f in ("name", "raw", "mode", "x", "y", "rot", "sx", "sy", "params", "pens", "tag",
+                  "image"):
+            setattr(self, f, getattr(other, f))
+        self._cache.clear()
+
+    def quarter_turned(self) -> bool:
+        c, s = _cos_sin(self.rot)
+        return abs(c) < 1e-9 or abs(s) < 1e-9
+
+    def scale_to(self, w: float, h: float) -> None:
+        """Make the part ``w`` x ``h`` mm on the bed, its top-left where it is.
+        A part turned to an odd angle keeps its proportions (``w`` decides).
+        A drawn shape is drawn again at the new size, so a rounded corner
+        keeps its radius; anything else is stretched."""
+        cw, ch = self.size()
+        fx = w / cw if cw > 1e-9 else 1.0
+        fy = h / ch if ch > 1e-9 else 1.0
+        if not self.quarter_turned():
+            fy = fx
+        c, _s = _cos_sin(self.rot)
+        dx, dy = (fy, fx) if abs(c) < 1e-9 else (fx, fy)   # 90/270: drawing x runs down the bed
+        if self.params and self.params.get("kind") in ("rect", "rounded", "ellipse", "polygon",
+                                                       "slot", "line"):
+            from gerber2rml.engine.gcc_spirit import shapes
+            x0, y0, x1, y1 = geometry.bbox([pl for pls in self.raw.values() for pl in pls])
+            self.params = shapes.resized(self.params, max(0.01, (x1 - x0) * dx),
+                                         max(0.01, (y1 - y0) * dy))
+            colour = next(iter(self.raw), shapes.CUT)
+            self.set_raw(shapes.shape_raw(self.params, colour))
+        else:
+            self.sx *= dx
+            self.sy *= dy
+            self._cache.clear()
+
+    def turn_to(self, deg: float) -> None:
+        """Turn to ``deg`` (clockwise), about the part's centre."""
+        cx, cy = self.centre()
+        self.rot = deg % 360
+        w, h = self.size()
+        self.x, self.y = cx - w / 2, cy - h / 2
+
+    def mirror(self, axis: str) -> None:
+        """Flip on the bed: ``"h"`` left-right, ``"v"`` top-bottom, in place."""
+        cx, cy = self.centre()
+        if axis == "h":
+            self.sx = -self.sx
+        else:
+            self.sy = -self.sy
+        self.rot = (-self.rot) % 360
+        w, h = self.size()
+        self.x, self.y = cx - w / 2, cy - h / 2
+
     def placed(self) -> dict[str, list[Polyline]]:
         return {op: [[(x + self.x, y + self.y) for x, y in pl] for pl in pls]
                 for op, pls in self.local().items()}

@@ -651,3 +651,77 @@ def test_drag_a_corner(app):
     p.do_undo()
     assert [round(v) for v in p.items[0].part.size()] == [20, 20]
     p.close()
+
+
+# ------------------------------------------------------------ size, angle, mirror
+def test_size_fields_keep_proportions_and_take_sums(app):
+    p = page(app)
+    p.add_drawn({"kind": "rect", "w": 40, "h": 20}, (100, 100))
+    assert p.lock.isChecked()
+    p.sw.lineEdit().setText("80")
+    p.sw.interpretText()
+    part = p.items[0].part
+    assert [round(v, 6) for v in part.size()] == [80, 40]
+    assert part.params["w"] == 80                     # redrawn, not stretched
+    p.lock.setChecked(False)
+    p.sh.lineEdit().setText("+5")
+    p.sh.interpretText()
+    assert [round(v, 6) for v in part.size()] == [80, 45]
+    p.do_undo()
+    assert [round(v, 6) for v in p.items[0].part.size()] == [40, 20]
+    p.close()
+
+
+def test_angle_field_turns_about_the_centre(app):
+    p = page(app)
+    p.add_parts([square(s=20)])
+    p.items[0].setPos(100, 100)
+    part = p.items[0].part
+    c0 = part.centre()
+    p.sang.setValue(45)
+    assert part.rot == 45
+    assert all(abs(a - b) < 1e-6 for a, b in zip(part.centre(), c0))
+    assert abs(part.size()[0] - 20 * 2 ** 0.5) < 1e-6
+    p.rotate()                                         # +90 from there
+    assert part.rot == 135
+    p.close()
+
+
+def test_mirror_button(app):
+    p = page(app)
+    p.add_drawn({"kind": "line", "points": [(0, 0), (10, 0), (10, 5)]}, (100, 100))
+    p.mirror_h_btn.click()
+    part = p.items[0].part
+    assert part.sx == -1 and "mirrored" in p.sel_size.text()
+    p.close()
+
+
+def test_drag_the_corner_handle_and_the_knob(app):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    p = page(app)
+    p.add_drawn({"kind": "rect", "w": 40, "h": 20}, (100, 100))
+    grip = p.handles.grips["se"]
+    assert grip.isVisible()
+    vp = p.view.viewport()
+    a = p.view.mapFromScene(140, 120)
+    b = p.view.mapFromScene(160, 140)
+    QTest.mousePress(vp, Qt.LeftButton, Qt.NoModifier, a)
+    QTest.mouseMove(vp, b)
+    QTest.mouseRelease(vp, Qt.LeftButton, Qt.NoModifier, b)
+    w, h = p.items[0].part.size()
+    assert abs(w - 60) < 2 and abs(h - 40) < 2
+    p.do_undo()
+    assert [round(v) for v in p.items[0].part.size()] == [40, 20]
+    # the knob: a quarter turn round the centre
+    p.items[0].setSelected(True)
+    knob = p.handles.grips["rot"]
+    centre = p.items[0].part.centre()
+    start = knob.mapToScene(knob.rect().center())
+    p.handles.grab("rot", start)
+    from PySide6.QtCore import QPointF
+    dx, dy = start.x() - centre[0], start.y() - centre[1]
+    p.handles.drag(QPointF(centre[0] - dy, centre[1] + dx), Qt.ShiftModifier)
+    p.handles.drop()
+    assert round(p.items[0].part.rot) == 90
+    p.close()

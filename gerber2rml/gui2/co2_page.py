@@ -50,6 +50,8 @@ from gerber2rml.engine.gcc_spirit import shapes
 from gerber2rml.gui2 import co2_dialogs, dialogs, theme
 from gerber2rml.gui2.vcanvas.tools import DrawTool, EditTool
 from gerber2rml.gui2.vcanvas.view import CanvasView
+from gerber2rml.gui2.vcanvas.fields import ExprSpin
+from gerber2rml.gui2.vcanvas.handles import Handles
 from gerber2rml.gui2.undo import PlacementUndo, install as install_undo
 from gerber2rml.engine.gcc_spirit.job import (
     PenSetting, build_move_job, build_travel_job, point_paths)
@@ -244,7 +246,7 @@ class PartItem(QGraphicsPathItem):
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemPositionChange:
             p: QPointF = value
-            snap = self.page.snap_mm()
+            snap = 0 if self.page._placing else self.page.snap_mm()
             x, y = p.x(), p.y()
             if snap > 0:
                 x, y = round(x / snap) * snap, round(y / snap) * snap
@@ -343,11 +345,13 @@ class Co2Page(QWidget):
         self._eng_cache = (None, None)
         self._auto_board = None    # the board whose stencil was put on the bed by itself
         self._drag_before = None   # the parts as they were when a drag began
+        self._placing = False      # True while a part is put exactly somewhere (no snap)
         self.undo = PlacementUndo(self._sync_undo_buttons)
 
         self.scene = QGraphicsScene(-20, -20, BED_W + 40, BED_H + 40)
         self.draw_bed()
         self.view = BedView(self.scene)
+        self.handles = Handles(self, self.scene)
         self.view.files_dropped.connect(self.add_files)
         self.view.point_requested.connect(self.point_here)
         self.view.move_requested.connect(lambda x, y: self.move_head(x, y))
@@ -397,24 +401,67 @@ class Co2Page(QWidget):
         g = QGroupBox("Selected part")
         f = QFormLayout(g)
         self.sel_name = QLabel("–")
-        self.sx, self.sy = QDoubleSpinBox(), QDoubleSpinBox()
+        sum_tip = " Type a number or a sum: 40/2, +5, *2."
+        self.sx, self.sy = ExprSpin(), ExprSpin()
         for s, mx in ((self.sx, BED_W), (self.sy, BED_H)):
             s.setRange(0, mx)
             s.setDecimals(1)
             s.setSuffix(" mm")
+            s.setToolTip("Where the part's top-left corner is." + sum_tip)
             s.valueChanged.connect(self.on_xy_edit)
+        self.sw, self.sh = ExprSpin(), ExprSpin()
+        for s, mx in ((self.sw, BED_W), (self.sh, BED_H)):
+            s.setRange(0.1, mx)
+            s.setDecimals(2)
+            s.setSuffix(" mm")
+            s.setToolTip("The part's size on the bed. The handles round it do the same." + sum_tip)
+        self.sw.valueChanged.connect(lambda _v: self.on_size_edit("w"))
+        self.sh.valueChanged.connect(lambda _v: self.on_size_edit("h"))
+        self.lock = QCheckBox("Keep proportions")
+        self.lock.setChecked(True)
+        self.lock.setToolTip("Width and height change together (Shift on a handle does the same)")
+        self.sang = ExprSpin()
+        self.sang.setRange(-360, 360)
+        self.sang.setDecimals(1)
+        self.sang.setSuffix(" °")
+        self.sang.setWrapping(True)
+        self.sang.setToolTip("Turn, clockwise, about the part's centre. Or drag the round knob "
+                             "outside its corner (Shift: 15° steps)." + sum_tip)
+        self.sang.valueChanged.connect(self.on_angle_edit)
         self.rot_btn = QPushButton("Rotate 90°")
+        self.rot_btn.setToolTip("Turn the selected parts a quarter turn (Ctrl+R)")
         self.rot_btn.clicked.connect(self.rotate)
+        self.mirror_h_btn = QPushButton("Mirror ↔")
+        self.mirror_h_btn.setToolTip("Flip left-right (Shift+H)")
+        self.mirror_h_btn.clicked.connect(lambda: self.mirror("h"))
+        self.mirror_v_btn = QPushButton("Mirror ↕")
+        self.mirror_v_btn.setToolTip("Flip top-bottom (Shift+V)")
+        self.mirror_v_btn.clicked.connect(lambda: self.mirror("v"))
         self.mode = QComboBox()
         self.mode.addItems(["Cut everything", "Score everything", "By colour (blue = score)",
                             "Engrave (fill)"])
         self.mode.currentIndexChanged.connect(self.on_mode)
         self.sel_size = QLabel("")
         f.addRow("Part", self.sel_name)
-        f.addRow("Size", self.sel_size)
-        f.addRow("X (from left)", self.sx)
-        f.addRow("Y (from back)", self.sy)
-        f.addRow(self.rot_btn)
+        f.addRow(self.sel_size)
+        xy = QHBoxLayout()
+        xy.addWidget(QLabel("X"))
+        xy.addWidget(self.sx, 1)
+        xy.addWidget(QLabel("Y"))
+        xy.addWidget(self.sy, 1)
+        f.addRow("Place", xy)
+        wh = QHBoxLayout()
+        wh.addWidget(QLabel("W"))
+        wh.addWidget(self.sw, 1)
+        wh.addWidget(QLabel("H"))
+        wh.addWidget(self.sh, 1)
+        f.addRow("Size", wh)
+        f.addRow("", self.lock)
+        f.addRow("Angle", self.sang)
+        row = QHBoxLayout()
+        for b in (self.rot_btn, self.mirror_h_btn, self.mirror_v_btn):
+            row.addWidget(b)
+        f.addRow(row)
         self.shape_btn = QPushButton("Edit shape…")
         self.shape_btn.setToolTip("Change a drawn shape's size, corner radius or sides")
         self.shape_btn.clicked.connect(self.edit_shape)
@@ -680,6 +727,8 @@ class Co2Page(QWidget):
                 self.addAction(a)
         for key, fn in ((QKeySequence.Delete, self.delete), (QKeySequence("Ctrl+R"), self.rotate),
                         (QKeySequence("F"), self.view.fit),
+                        (QKeySequence("Shift+H"), lambda: self.mirror("h")),
+                        (QKeySequence("Shift+V"), lambda: self.mirror("v")),
                         (QKeySequence("T"), lambda: self.add_text())):
             a = QAction(self)
             a.setShortcut(key)
@@ -924,9 +973,12 @@ class Co2Page(QWidget):
             return                      # torn down
         sel = self.selected()
         enabled = len(sel) == 1
-        for w in (self.sx, self.sy, self.mode):
+        for w in (self.sx, self.sy, self.mode, self.sw, self.sh, self.sang, self.lock):
             w.setEnabled(enabled)
         self.rot_btn.setEnabled(bool(sel))
+        self.mirror_h_btn.setEnabled(bool(sel))
+        self.mirror_v_btn.setEnabled(bool(sel))
+        self.handles.attach(sel[0] if enabled and self.view.tool is None else None)
         self.shape_btn.setEnabled(enabled and bool(sel[0].part.params))
         self.lines_btn.setEnabled(enabled)
         if not enabled:
@@ -937,13 +989,86 @@ class Co2Page(QWidget):
         self._syncing = True
         self.sel_name.setText(it.part.name)
         w, h = it.part.size()
-        self.sel_size.setText(f"{w:.1f} × {h:.1f} mm")
+        self.sel_size.setText(self.part_summary(it.part))
         self.sx.setValue(it.part.x)
         self.sy.setValue(it.part.y)
+        self.sw.setValue(w)
+        self.sh.setValue(h)
+        ang = it.part.rot % 360
+        self.sang.setValue(ang - 360 if ang > 180 else ang)
         self.mode.setCurrentIndex(MODES.index(it.part.mode))
         self._syncing = False
 
+    def part_summary(self, part) -> str:
+        """One line under the part's name: what it is."""
+        bits = []
+        if part.params:
+            bits.append(shapes.describe(part.params))
+        if part.sx < 0 or part.sy < 0:
+            bits.append("mirrored")
+        n_open = shapes.open_paths(part.raw)
+        if n_open:
+            bits.append(f"{n_open} open line(s): cut or score only")
+        return ", ".join(bits)
+
+    def on_size_edit(self, which):
+        if self._syncing:
+            return
+        sel = self.selected()
+        if len(sel) != 1:
+            return
+        it = sel[0]
+        w0, h0 = it.part.size()
+        w, h = self.sw.value(), self.sh.value()
+        if self.lock.isChecked() or not it.part.quarter_turned():
+            if which == "w" and w0 > 1e-9:
+                h = h0 * w / w0
+            elif which == "h" and h0 > 1e-9:
+                w = w0 * h / h0
+        self.remember(merge="size")
+        q = it.part.copy()
+        q.scale_to(w, h)
+        self.apply_part(it, q)
+
+    def on_angle_edit(self, v):
+        if self._syncing:
+            return
+        sel = self.selected()
+        if len(sel) != 1:
+            return
+        self.remember(merge="angle")
+        q = sel[0].part.copy()
+        q.turn_to(v)
+        self.apply_part(sel[0], q)
+
+    def mirror(self, axis):
+        sel = self.selected()
+        if not sel:
+            return
+        self.remember()
+        for it in sel:
+            q = it.part.copy()
+            q.mirror(axis)
+            self.apply_part(it, q)
+
+    def apply_part(self, item, part):
+        """``item`` takes on ``part`` (a resized / turned copy of its own)."""
+        item.part.assign(part)
+        item.rebuild()
+        self._placing = True            # exactly there: the snap grid is for hand drags
+        try:
+            item.setPos(item.part.x, item.part.y)
+        finally:
+            self._placing = False
+        item.update()
+        self.handles.place()
+        sel = self.selected()
+        if len(sel) == 1 and sel[0] is item:
+            self.on_selection()
+        self.check()
     def on_part_moved(self, it):
+        if hasattr(self, "handles"):
+            self.handles.place()
         sel = self.selected()
         if len(sel) == 1 and sel[0] is it:
             self._syncing = True
@@ -973,10 +1098,9 @@ class Co2Page(QWidget):
         if self.selected():
             self.remember()
         for it in self.selected():
-            it.part.rot = (it.part.rot + 90) % 360
-            it.rebuild()
-            it.setPos(it.part.x, it.part.y)  # re-clamp to the bed
-            it.update()
+            q = it.part.copy()
+            q.turn_to(it.part.rot + 90)
+            self.apply_part(it, q)
         self.on_selection()
         self.check()
 
@@ -1046,6 +1170,9 @@ class Co2Page(QWidget):
                else tool.kind)
         if key in self.tool_buttons:
             self.tool_buttons[key].setChecked(True)
+        self.handles.attach(None)
+        if tool is None:
+            self.on_selection()
         self.radius_spin.setVisible(key == "rounded")
         self.sides_spin.setVisible(key == "polygon")
         self.view.setDragMode(QGraphicsView.RubberBandDrag if tool is None
@@ -1154,7 +1281,11 @@ class Co2Page(QWidget):
             part.x += o_old[0] - o_new[0]
             part.y += o_old[1] - o_new[1]
         item.rebuild()
-        item.setPos(part.x, part.y)
+        self._placing = True
+        try:
+            item.setPos(part.x, part.y)
+        finally:
+            self._placing = False
         if part.mode == ENGRAVE and shapes.open_paths(part.raw):
             self.show_notes(f"{part.name} now has open lines: they enclose nothing, so they "
                             "are not engraved. Set its Lines to Cut or Score to burn them.",
