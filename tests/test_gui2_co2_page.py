@@ -198,6 +198,9 @@ def test_no_polling_while_hidden(app, laser):
 def test_board_stencil_from_the_loaded_folder(app, laser):
     p = page(app, board=lambda: (WROOM, "wroom"))
     assert p.stencil_btn.isEnabled()
+    assert len(p.items) == 1                      # put there by itself on showing
+    p.items[0].setSelected(True)
+    p.delete()
     part = p.add_board_stencil()
     assert part is not None and len(p.items) == 1
     assert p.material.currentText() == materials.STENCIL_MATERIAL
@@ -395,3 +398,46 @@ def test_board_stencil_from_the_window_board(win, laser):
     assert Path(folder) == WROOM
     assert page.add_board_stencil() is not None
     assert "47 paste holes" in page.notes.text()
+
+
+def test_a_loaded_board_puts_its_stencil_on_the_bed_by_itself(app, laser, tmp_path):
+    import shutil
+    other = tmp_path / "other"
+    shutil.copytree(WROOM, other)
+    loaded = [(WROOM, "wroom")]
+    p = page(app, board=lambda: loaded[0])
+    assert [it.part.name for it in p.items] == ["wroom stencil"]
+    assert p.material.currentText() == materials.STENCIL_MATERIAL
+    p.refresh_status()                            # the same board: not added twice
+    assert len(p.items) == 1
+    loaded[0] = (other, "other")                  # another board: it takes the place
+    p.refresh_status()
+    assert [it.part.name for it in p.items] == ["other stencil"]
+    p.items[0].setSelected(True)                  # deleted by hand: stays gone
+    p.delete()
+    p.refresh_status()
+    assert p.items == []
+    p.close()
+
+
+def test_a_board_without_paste_adds_nothing(app, laser, tmp_path):
+    import shutil
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    for f in WROOM.iterdir():
+        if "Paste" not in f.name:
+            shutil.copy(f, bare / f.name)
+    p = page(app, board=lambda: (bare, "bare"))
+    assert p.items == []
+    assert p.stencil_btn.isEnabled()              # the button still says why, when pressed
+    p.close()
+
+
+def test_hidden_page_waits_until_shown(app, laser):
+    p = co2_page.Co2Page(board=lambda: (WROOM, "wroom"))
+    p.refresh_status()
+    assert p.items == []
+    p.show()
+    app.processEvents()
+    assert len(p.items) == 1
+    p.close()

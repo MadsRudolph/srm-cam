@@ -311,6 +311,8 @@ class Co2Page(QWidget):
         self.last_message = ""
         self._engraved_for = None  # parts the engraving was sent for (step 1 of 2)
         self._eng_cache = (None, None)
+        self._auto_board = None    # the board whose stencil was put on the bed by itself
+        self._auto_item = None     # ... and that stencil, replaced when another board loads
 
         self.scene = QGraphicsScene(-20, -20, BED_W + 40, BED_H + 40)
         self.draw_bed()
@@ -625,6 +627,7 @@ class Co2Page(QWidget):
     # ---------- visibility: no polling while hidden ----------
     def showEvent(self, e):
         super().showEvent(e)
+        self.auto_board_stencil()
         self.refresh_status()
         self.status_timer.start(1500)
         self.head_timer.start(HEAD_POLL_MS)
@@ -956,6 +959,34 @@ class Co2Page(QWidget):
                           f"udev rule ({device.UDEV_PATH}), then replug.")
         return node, f"Laser ready ({node})"
 
+    def auto_board_stencil(self):
+        """A board loaded in the window puts its paste stencil on the bed by
+        itself, once per board, if it has a paste layer. A newly loaded board's
+        stencil takes the place of the one put there for the board before."""
+        got = self.board()
+        if not got:
+            return None
+        folder, _name = got
+        key = str(folder)
+        if key == self._auto_board:
+            return None
+        self._auto_board = key
+        from gerber2rml.engine.stencil import paste_layer_path
+        try:
+            if not (paste_layer_path(folder, "bottom") or paste_layer_path(folder, "top")):
+                return None
+        except OSError:
+            return None
+        old = self._auto_item
+        if old is not None and old in self.items:
+            self.scene.removeItem(old)
+            self.items.remove(old)
+        self._auto_item = None
+        part = self.add_board_stencil()
+        if part is not None:
+            self._auto_item = self.items[-1]
+        return part
+
     def refresh_status(self):
         self.node, self.node_note = self.find_node()
         probs = self.problems()
@@ -977,6 +1008,8 @@ class Co2Page(QWidget):
             b.setEnabled(have and self.node is not None)
         self.stencil_btn.setEnabled(bool(self.board()))
         self.silk_btn.setEnabled(bool(self.board()))
+        if self.isVisible():
+            self.auto_board_stencil()
         if self.node is None:
             self.head.setVisible(False)
             self.head_label.setVisible(False)
