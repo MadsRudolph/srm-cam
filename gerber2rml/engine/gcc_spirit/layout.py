@@ -9,13 +9,19 @@ from gerber2rml.engine.gcc_spirit.job import Layer, PenSetting, build_job
 
 Polyline = list[tuple[float, float]]
 SCORE_COLOURS = {"#0000ff"}
+# Layer names a part can carry whatever its mode: "engrave" lines are filled
+# (raster.engrave_job), "guide" lines are drawn on the bed to place the part
+# by (a board's outline under its silkscreen) and never burned.
+ENGRAVE, GUIDE = "engrave", "guide"
+VECTOR_OPS = ("score", "cut")
 
 
 @dataclass
 class Part:
     name: str
     raw: dict[str, list[Polyline]]   # colour/layer -> polylines, file coordinates (mm, y down)
-    mode: str = "cut"                # "cut" | "score" | "colour" (blue = score, rest = cut)
+    mode: str = "cut"                # "cut" | "score" | "engrave" | "colour"
+                                     # (colour: blue = score, "engrave" = engrave, rest = cut)
     x: float = 0.0                   # bed position of the part's top-left corner, mm
     y: float = 0.0
     rot: int = 0                     # 0, 90, 180, 270 (clockwise)
@@ -32,7 +38,11 @@ class Part:
             return self._cache[key]
         ops: dict[str, list[Polyline]] = {}
         for colour, pls in self.raw.items():
-            if self.mode == "colour":
+            if colour in (ENGRAVE, GUIDE) and self.mode == "colour":
+                op = colour
+            elif colour == GUIDE:
+                op = GUIDE                   # never burned, whatever the mode
+            elif self.mode == "colour":
                 op = "score" if colour in SCORE_COLOURS else "cut"
             else:
                 op = self.mode
@@ -114,13 +124,16 @@ def make_job(parts: list[Part], settings: dict[str, PenSetting], passes: int = 1
              autofocus: bool = False, air: bool = True, kerf: float = 0.0,
              spread: bool = False, free_margin: float = 0.0, burn_holes: float = 0.0,
              bed: tuple[float, float] = (740.0, 460.0)) -> bytes:
-    """kerf: full cut width in mm; cut outlines are offset per part so parts
-    come out at their drawn size (scoring lines are not offset)."""
+    """The cut/score (vector) job. kerf: full cut width in mm; cut outlines
+    are offset per part so parts come out at their drawn size (scoring lines
+    are not offset). Engrave and guide lines are not in it: an engraving is a
+    raster job of its own (raster.engrave_job). Raises ValueError when there
+    is nothing to cut or score."""
     # per op: holes (cut first) and the rest (outlines, cut after the holes)
     holes_by: dict[str, list[Polyline]] = {}
     rest_by: dict[str, list[Polyline]] = {}
     for p in parts:
-        placed = p.placed()
+        placed = {op: pls for op, pls in p.placed().items() if op in VECTOR_OPS}
         marks = placed.get("score", [])
         for op, pls in placed.items():
             if op != "cut":
