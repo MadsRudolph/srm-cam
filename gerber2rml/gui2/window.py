@@ -696,6 +696,8 @@ class MainWindow(QMainWindow):
         self.modes.addWidget(self.cnc_body)
         self.laser_view = None
         self._laser_token = None
+        # DTU's GCC Spirit CO2 laser (gui2/co2_page.py), made when first shown.
+        self.co2_view = None
         # A project of many boards, each ticked off (gui2/projectpage.py).
         from gerber2rml.gui2 import projectpage
         self.project_ctl = projectpage.ProjectController(self)
@@ -765,6 +767,14 @@ class MainWindow(QMainWindow):
         elif (ev.type() == QEvent.KeyPress and ev.key() == Qt.Key_Escape
                 and not self._esc_down):
             self._esc_down = True
+            co2 = getattr(self, "co2_view", None)
+            if co2 is not None and self.mode() == "co2":
+                # The CO2 laser has no USB stop: Escape drops a collected
+                # move not yet sent. The mill is still stopped if it runs.
+                co2.cancel_pending()
+                if self.link.can_stop_something():
+                    self.bar._stop()
+                return super().eventFilter(obj, ev)
             view = getattr(self, "laser_view", None)
             if view is not None and view._worker_running():
                 # Escape stops the laser as well, whichever page is up.
@@ -791,8 +801,8 @@ class MainWindow(QMainWindow):
         pad = getattr(getattr(self, "bar", None), "pad", None)
         if pad is None or not pad.keys_on():
             return False
-        if self.mode() == "laser":
-            return False           # the laser page's arrows move its job
+        if self.mode() in ("laser", "co2"):
+            return False           # the laser pages' arrows are their own
         if ev.key() not in KEY_DIRECTIONS:
             return False
         if QApplication.activeModalWidget() is not None:
@@ -845,6 +855,9 @@ class MainWindow(QMainWindow):
                            "cut the board out (Ctrl+1)"),
             ("laser", "Laser", "The xTool F1 Ultra fiber laser: copper traces, "
                                "solder mask, silkscreen and stencil (Ctrl+2)"),
+            ("co2", "CO2", "DTU's GCC LaserPro Spirit CO2 laser, 740 x 460 mm: "
+                           "cut parts, and this board's paste stencil in mylar "
+                           "(Ctrl+4)"),
             ("project", "Project", "Many boards, each ticked off step by "
                                    "step as it is made (Ctrl+3)")],
             "cnc")
@@ -1007,6 +1020,7 @@ class MainWindow(QMainWindow):
         self._act(v, "The CNC mill", lambda: self.show_mode("cnc"), "Ctrl+1")
         self._act(v, "The xTool laser", lambda: self.show_mode("laser"), "Ctrl+2")
         self._act(v, "The project", lambda: self.show_mode("project"), "Ctrl+3")
+        self._act(v, "The CO2 laser", lambda: self.show_mode("co2"), "Ctrl+4")
         v.addSeparator()
         self._act(v, "Fit the work", self.action_fit, "Ctrl+0")
         self._act(v, "Fit the whole bed", lambda: self.stage.fit(), "Ctrl+Shift+0")
@@ -1831,7 +1845,7 @@ class MainWindow(QMainWindow):
                            "ok" if boxes else "idle")
         # A chip shows once it has something to say: four dim words were
         # 330 px of a header that has to fit a laptop.
-        on_mill = self.mode() != "laser"
+        on_mill = self.mode() not in ("laser", "co2")
         lit = {"mesh": n > 0, "fit": fit is not None, "photo": photo,
                "boxes": bool(boxes)}
         for name, chip in chips.items():
@@ -2087,7 +2101,7 @@ class MainWindow(QMainWindow):
                 cur = self._current_step
                 self.traveller.select(cur.key if cur is not None else "setup")
             return
-        if self.mode() == "laser":
+        if self.mode() in ("laser", "co2"):
             self.show_mode("cnc")
         # A mode a page put the bed in belongs to that page: leaving Fix
         # spots with its boxes armed made dragging the board on Your board
@@ -4112,6 +4126,9 @@ class MainWindow(QMainWindow):
         # one key and Qt runs neither.
         laser = getattr(self, "laser_view", None)
         on_mill = laser is None or self.modes.currentWidget() is not laser
+        co2 = getattr(self, "co2_view", None)
+        if co2 is not None and self.modes.currentWidget() is co2:
+            on_mill = False                 # nothing of the mill's to undo there
         for name, on in (("undo_act", can_undo), ("redo_act", can_redo)):
             act = getattr(self, name, None)
             if act is not None:
@@ -4185,7 +4202,7 @@ class MainWindow(QMainWindow):
             getattr(self, "_side_files", []) or [])
         self.sheet.show_plan(self.plan, **args)
         self.centre.setCurrentWidget(self.sheet)
-        if self.mode() == "laser":
+        if self.mode() in ("laser", "co2"):
             self.show_mode("cnc")
 
     def record_files(self, paths, heading):
@@ -5836,7 +5853,8 @@ class MainWindow(QMainWindow):
                 self._mask_shrink)
 
     def show_mode(self, mode):
-        """``"cnc"`` or ``"laser"``: which machine the window is set up for.
+        """``"cnc"``, ``"laser"`` (the xTool), ``"co2"`` (the GCC Spirit) or
+        ``"project"``: which machine the window is set up for.
         The laser page follows the board loaded here; a job running on the
         laser carries on while the mill's page is up."""
         if mode == "project" and not tier.is_full():
@@ -5855,9 +5873,13 @@ class MainWindow(QMainWindow):
         elif mode == "project":
             self.project_ctl.page.refresh()
             self.modes.setCurrentWidget(self.project_ctl.page)
+        elif mode == "co2":
+            page = self._co2_page()
+            self.modes.setCurrentWidget(page)
+            page.view.setFocus()
         else:
             self.modes.setCurrentWidget(self.cnc_body)
-        on_laser = mode in ("laser", "project")
+        on_laser = mode in ("laser", "project", "co2")
         self.mode_switch.set_current(mode)
         for w in self._cnc_header:
             w.setVisible(not on_laser)
@@ -5875,10 +5897,29 @@ class MainWindow(QMainWindow):
         if self.plan is not None and self.plan.by_key(key) is not None:
             self.traveller.select(key)
 
+    def _co2_page(self):
+        """The CO2 laser's page, made the first time it is shown."""
+        if self.co2_view is None:
+            from gerber2rml.gui2.co2_page import Co2Page
+            self.co2_view = Co2Page(self, board=self._co2_board)
+            self.modes.addWidget(self.co2_view)
+        return self.co2_view
+
+    def _co2_board(self):
+        """(Gerber folder, name) of the board the CO2 page's stencil is cut
+        for, or None with no board loaded."""
+        st = self.state
+        if st.board is None:
+            return None
+        folder = self._laser_board().gerber_dir
+        return (folder, st.name) if folder else None
+
     def mode(self):
         cur = self.modes.currentWidget()
         if cur is self.laser_view:
             return "laser"
+        if cur is not None and cur is self.co2_view:
+            return "co2"
         if cur is self.project_ctl.page:
             return "project"
         return "cnc"

@@ -180,6 +180,8 @@ def machine_settings(node: str, timeout: float = 1.0) -> list[str] | None:
                         out += chunk
                 finally:
                     os.close(fd)
+            while (i := out.find(b"\x1b\x00\x1cHAAS")) >= 0:   # someone else's status answer
+                out = out[:i] + out[i + 28:]
             if not out:
                 return None
             return [f.strip() for f in out.decode("latin1").split(",")][:-1] if out.endswith(b",") \

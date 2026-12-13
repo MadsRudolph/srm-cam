@@ -1,0 +1,1117 @@
+"""The CO2 page: DTU's GCC LaserPro Spirit, beside the mill and the xTool.
+
+Ported from the standalone ``spirit`` app (gcc-spirit/spirit/gui.py), which
+was tested on the laser: place DXF parts (SVG with the optional svgelements)
+on the 740 x 460 mm bed, pick a material, Send. A loaded KiCad board's paste
+stencil goes on in one click (``Board stencil``), set up for 7 mil mylar.
+
+Facts about the laser this page is built on (2026-12):
+
+* Y = 0 is the BACK of the bed; the bed's rulers lie along the back and left
+  edges, and a cut there lands on the ruler (the hatched no-cut zone).
+* A job starts BY ITSELF the moment it arrives, and every job beeps - a jog is
+  a job, so arrow presses in a row are collected into ONE move.
+* The status question is answered between jobs, never during one: no answer
+  means busy. It is asked quietly (``wait=False``) so it never waits for, or
+  lands inside, a job being written (``device.LOCK``).
+* On Windows GCC's own driver owns the USB device: there is no node here, so
+  the page says so and a job is saved as a .gcc file instead.
+
+Nothing talks to the laser while the page is hidden.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+import threading
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QPointF, QRectF, QSettings, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QBrush, QColor, QKeySequence, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGraphicsItem,
+    QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView,
+    QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QMenu, QPushButton,
+    QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+)
+
+from gerber2rml.engine.gcc_spirit import BED_MM, device, materials
+from gerber2rml.gui2 import dialogs
+from gerber2rml.engine.gcc_spirit.job import (
+    PenSetting, build_move_job, build_travel_job, point_paths)
+from gerber2rml.engine.gcc_spirit.layout import (
+    Part, arrange, frame_paths, load_gcc_parts, load_part, make_job)
+
+BED_W, BED_H = BED_MM
+# The bed's own rulers lie along the back (Y = 0) and left (X = 0) edges: a
+# cut there lands on the ruler, not the material (seen 2026-12-13). Measured
+# on the laser: material pushed against them starts at X ~ -0.3, Y ~ 2.8 mm.
+RULER_X, RULER_Y = 1.0, 3.5
+OP_COLOUR = {"cut": QColor("#ff4d4d"), "score": QColor("#4ea8ff")}
+SETTINGS = ("SRM-CAM", "co2-laser")
+HEAD_POLL_MS = 250
+JOG_COLLECT_MS = 700
+
+
+def _writable(node: str) -> bool:
+    return os.access(node, os.W_OK)
+
+
+STATUS_HEAD = b"\x1b\x00\x1cHAAS"
+
+
+def status_answer_ok(st: bytes | None) -> bool:
+    """A status answer that is really one: another program asking the same
+    node can read ours, or we theirs (an F/X answer is ASCII). Anything that
+    is not a status frame with a good checksum is dropped, not parsed."""
+    return bool(st) and st.startswith(STATUS_HEAD) and device.check_answer(st)
+
+
+def shiboken_valid(obj) -> bool:
+    try:
+        import shiboken6
+        return shiboken6.isValid(obj)
+    except ImportError:                 # pragma: no cover
+        return True
+
+
+def _start(work) -> None:
+    """Talk to the laser off the GUI thread (a write takes as long as the
+    laser takes the bytes)."""
+    threading.Thread(target=work, daemon=True).start()
+
+
+# ---------------------------------------------------------------- materials
+def load_materials() -> dict:
+    """The built-in presets with the user's own (QSettings, JSON) on top."""
+    mats = {k: dict(v) for k, v in materials.BUILTIN.items()}
+    raw = QSettings(*SETTINGS).value("materials", "")
+    try:
+        user = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        user = {}
+    if isinstance(user, dict):
+        mats.update({k: v for k, v in user.items() if isinstance(v, dict) and "cut" in v})
+    return mats
+
+
+def save_material(name: str, preset: dict) -> None:
+    cfg = QSettings(*SETTINGS)
+    raw = cfg.value("materials", "")
+    try:
+        user = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        user = {}
+    user[name] = preset
+    cfg.setValue("materials", json.dumps(user))
+    cfg.sync()
+
+
+# ---------------------------------------------------------------- the bed
+class PartItem(QGraphicsPathItem):
+    def __init__(self, part: Part, page: "Co2Page"):
+        super().__init__()
+        self.part, self.page = part, page
+        self.children_paths = []
+        self.setFlags(QGraphicsItem.ItemIsMovable | QGraphicsItem.ItemIsSelectable
+                      | QGraphicsItem.ItemSendsGeometryChanges)
+        self.label = QGraphicsSimpleTextItem(part.name, self)
+        self.label.setBrush(QColor("#98a2ac"))
+        self.label.setScale(0.35)
+        self.rebuild()
+        self.setPos(part.x, part.y)
+
+    def rebuild(self):
+        self.prepareGeometryChange()
+        for c in self.children_paths:
+            if self.scene():
+                self.scene().removeItem(c)
+        self.children_paths = []
+        w, h = self.part.size()
+        box = QPainterPath()
+        box.addRect(0, 0, w, h)
+        self.setPath(box)
+        self.setBrush(QBrush(QColor(255, 255, 255, 1)))  # clickable inside
+        self.setPen(QPen(Qt.NoPen))
+        for op, pls in self.part.local().items():
+            qp = QPainterPath()
+            for pl in pls:
+                qp.moveTo(*pl[0])
+                for pt in pl[1:]:
+                    qp.lineTo(*pt)
+            child = QGraphicsPathItem(qp, self)
+            pen = QPen(OP_COLOUR[op], 0)
+            pen.setCosmetic(True)
+            pen.setWidthF(1.5)
+            child.setPen(pen)
+            child.setAcceptedMouseButtons(Qt.NoButton)
+            self.children_paths.append(child)
+        self.label.setPos(1, 1)
+        m = self.page.free_margin()
+        if m > 0:
+            fr = QGraphicsRectItem(-m, -m, w + 2 * m, h + 2 * m, self)
+            pen = QPen(OP_COLOUR["cut"], 0)
+            pen.setCosmetic(True)
+            pen.setWidthF(1.0)
+            pen.setStyle(Qt.DashLine)
+            fr.setPen(pen)
+            fr.setAcceptedMouseButtons(Qt.NoButton)
+            self.children_paths.append(fr)
+
+    def paint(self, painter, option, widget=None):
+        w, h = self.part.size()
+        pen = QPen(QColor("#f0a33c") if self.isSelected() else QColor(0, 0, 0, 0))
+        pen.setCosmetic(True)
+        pen.setWidthF(1.5)
+        pen.setStyle(Qt.DashLine)
+        painter.setPen(pen)
+        painter.setBrush(QColor(240, 163, 60, 40) if self.isSelected() else QColor(0, 0, 0, 0))
+        painter.drawRect(QRectF(0, 0, w, h))
+
+    def itemChange(self, change, value):
+        if change == QGraphicsItem.ItemPositionChange:
+            p: QPointF = value
+            snap = self.page.snap_mm()
+            x, y = p.x(), p.y()
+            if snap > 0:
+                x, y = round(x / snap) * snap, round(y / snap) * snap
+            w, h = self.part.size()
+            x = min(max(x, 0.0), BED_W - w)
+            y = min(max(y, 0.0), BED_H - h)
+            return QPointF(x, y)
+        if change == QGraphicsItem.ItemPositionHasChanged:
+            self.part.x, self.part.y = self.pos().x(), self.pos().y()
+            self.page.on_part_moved(self)
+        return super().itemChange(change, value)
+
+
+class BedView(QGraphicsView):
+    files_dropped = Signal(list)
+    point_requested = Signal(float, float)
+    move_requested = Signal(float, float)
+
+    def __init__(self, scene):
+        super().__init__(scene)
+        self.setRenderHint(QPainter.Antialiasing)
+        self.setDragMode(QGraphicsView.RubberBandDrag)
+        self.setAcceptDrops(True)
+        self.setBackgroundBrush(QColor("#08090b"))
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setFrameShape(QFrame.NoFrame)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.fitInView(QRectF(-15, -15, BED_W + 30, BED_H + 30), Qt.KeepAspectRatio)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    dragMoveEvent = dragEnterEvent
+
+    def dropEvent(self, e):
+        self.files_dropped.emit([u.toLocalFile() for u in e.mimeData().urls()])
+
+    def contextMenuEvent(self, e):
+        p = self.mapToScene(e.pos())
+        x, y = p.x(), p.y()
+        if not (0 <= x <= BED_W and 0 <= y <= BED_H):
+            return
+        m = QMenu(self)
+        mv = m.addAction(f"Move head here  (X {x:.1f}, Y {y:.1f} mm)")
+        a = m.addAction("Point laser here (small circle, laser off)")
+        got = m.exec(e.globalPos())
+        if got is mv:
+            self.move_requested.emit(x, y)
+        elif got is a:
+            self.point_requested.emit(x, y)
+
+    def mouseDoubleClickEvent(self, e):
+        """Double-click on the empty bed: send the head there (parts keep their double-click)."""
+        p = self.mapToScene(e.position().toPoint())
+        it = self.itemAt(e.position().toPoint())
+        on_part = it is not None and bool(
+            it.flags() & QGraphicsItem.ItemIsSelectable
+            or (it.parentItem() and it.parentItem().flags() & QGraphicsItem.ItemIsSelectable))
+        if not on_part and 0 <= p.x() <= BED_W and 0 <= p.y() <= BED_H:
+            self.move_requested.emit(p.x(), p.y())
+            e.accept()
+            return
+        super().mouseDoubleClickEvent(e)
+
+
+class _Sender(QObject):
+    """Carries a worker thread's result back to the page's thread."""
+    done = Signal(str, bool)
+    info = Signal(str)
+
+
+# ---------------------------------------------------------------- the page
+class Co2Page(QWidget):
+    """``board`` returns ``(gerber_folder, name)`` of the board loaded in the
+    window, or None: what Board stencil cuts."""
+
+    def __init__(self, parent=None, board=None):
+        super().__init__(parent)
+        self.board = board or (lambda: None)
+        self.items: list[PartItem] = []
+        self._syncing = False
+        self.node: str | None = None
+        self.node_note = ""
+        self.head_pos = None      # last position the laser reported
+        self.head_busy = False
+        self.jog_target = None    # where the last move was sent
+        self.sending = False
+        self.last_message = ""
+
+        self.scene = QGraphicsScene(-20, -20, BED_W + 40, BED_H + 40)
+        self.draw_bed()
+        self.view = BedView(self.scene)
+        self.view.files_dropped.connect(self.add_files)
+        self.view.point_requested.connect(self.point_here)
+        self.view.move_requested.connect(lambda x, y: self.move_head(x, y))
+        self.scene.selectionChanged.connect(self.on_selection)
+
+        side = QVBoxLayout()
+        side.setSpacing(8)
+        title = QLabel("GCC Spirit CO2 laser · 740 × 460 mm")
+        title.setStyleSheet("font-weight: bold")
+        side.addWidget(title)
+        b = QPushButton("Add files…")
+        b.setToolTip("DXF parts (SVG needs the svgelements package), or a saved .gcc job. "
+                     "You can also drag files onto the bed.")
+        b.clicked.connect(self.open_files)
+        self.stencil_btn = QPushButton("Board stencil")
+        self.stencil_btn.setToolTip("The loaded board's solder-paste stencil, set up for 7 mil "
+                                    "mylar: paste holes cut, board outline marked, cut free.")
+        self.stencil_btn.clicked.connect(self.add_board_stencil)
+        row = QHBoxLayout()
+        row.addWidget(b)
+        row.addWidget(self.stencil_btn)
+        side.addLayout(row)
+        row = QHBoxLayout()
+        for text, fn in (("Arrange", self.do_arrange), ("Duplicate", self.duplicate),
+                         ("Delete", self.delete)):
+            bb = QPushButton(text)
+            bb.clicked.connect(fn)
+            row.addWidget(bb)
+        side.addLayout(row)
+        self.notes = QLabel("")
+        self.notes.setWordWrap(True)
+        self.notes.setVisible(False)
+        side.addWidget(self.notes)
+
+        # selected part
+        g = QGroupBox("Selected part")
+        f = QFormLayout(g)
+        self.sel_name = QLabel("–")
+        self.sx, self.sy = QDoubleSpinBox(), QDoubleSpinBox()
+        for s, mx in ((self.sx, BED_W), (self.sy, BED_H)):
+            s.setRange(0, mx)
+            s.setDecimals(1)
+            s.setSuffix(" mm")
+            s.valueChanged.connect(self.on_xy_edit)
+        self.rot_btn = QPushButton("Rotate 90°")
+        self.rot_btn.clicked.connect(self.rotate)
+        self.mode = QComboBox()
+        self.mode.addItems(["Cut everything", "Score everything", "By colour (blue = score)"])
+        self.mode.currentIndexChanged.connect(self.on_mode)
+        self.sel_size = QLabel("")
+        f.addRow("Part", self.sel_name)
+        f.addRow("Size", self.sel_size)
+        f.addRow("X (from left)", self.sx)
+        f.addRow("Y (from back)", self.sy)
+        f.addRow(self.rot_btn)
+        f.addRow("Lines", self.mode)
+        side.addWidget(g)
+
+        # sheet + snap
+        g = QGroupBox("Sheet")
+        f = QFormLayout(g)
+        self.sheet_w, self.sheet_h = QDoubleSpinBox(), QDoubleSpinBox()
+        for s, v, mx in ((self.sheet_w, 600, BED_W), (self.sheet_h, 400, BED_H)):
+            s.setRange(10, mx)
+            s.setValue(v)
+            s.setDecimals(0)
+            s.setSuffix(" mm")
+            s.valueChanged.connect(self.update_sheet)
+        self.gap = QDoubleSpinBox()
+        self.gap.setRange(0, 50)
+        self.gap.setValue(3)
+        self.gap.setSuffix(" mm")
+        self.snap = QComboBox()
+        self.snap.addItems(["off", "0.5 mm", "1 mm", "5 mm", "10 mm"])
+        self.snap.setCurrentIndex(2)
+        f.addRow("Width", self.sheet_w)
+        f.addRow("Height", self.sheet_h)
+        f.addRow("Gap when arranging", self.gap)
+        f.addRow("Snap", self.snap)
+        side.addWidget(g)
+
+        # laser settings
+        g = QGroupBox("Laser settings")
+        f = QFormLayout(g)
+        self.material = QComboBox()
+        self.material.currentTextChanged.connect(self.on_material)
+        self.verified = QLabel("")
+        f.addRow("Material", self.material)
+        f.addRow(self.verified)
+        self.spins = {}
+        pens = QGridLayout()
+        pens.setHorizontalSpacing(4)
+        for c, text in enumerate(("", "Power %", "Speed %", "PPI")):
+            pens.addWidget(QLabel(text), 0, c)
+        for row, op in enumerate(("cut", "score"), 1):
+            pw, sp, ppi = QDoubleSpinBox(), QDoubleSpinBox(), QSpinBox()
+            pw.setRange(0, 100); pw.setDecimals(1)
+            sp.setRange(0.1, 100); sp.setDecimals(1)
+            ppi.setRange(1, 1000)
+            lab = QLabel(op.capitalize())
+            lab.setStyleSheet(f"color: {OP_COLOUR[op].name()}; font-weight: bold")
+            pens.addWidget(lab, row, 0)
+            for c, w in enumerate((pw, sp, ppi), 1):
+                w.setMinimumWidth(70)
+                pens.addWidget(w, row, c)
+                w.valueChanged.connect(self.on_setting_edit)
+            self.spins[op] = (pw, sp, ppi)
+        f.addRow(pens)
+        self.passes = QSpinBox()
+        self.passes.setRange(1, 10)
+        f.addRow("Passes", self.passes)
+        self.kerf = QDoubleSpinBox()
+        self.kerf.setRange(0, 1)
+        self.kerf.setDecimals(2)
+        self.kerf.setSingleStep(0.01)
+        self.kerf.setSuffix(" mm")
+        self.kerf.setToolTip("Width of material the beam burns away. Outlines are cut half of this "
+                             "further out and holes half of this further in, so parts come out at "
+                             "the size you drew. 0 = cut exactly on the line.")
+        self.kerf.valueChanged.connect(self.on_setting_edit)
+        f.addRow("Kerf", self.kerf)
+        fr_row = QHBoxLayout()
+        self.free = QCheckBox("Cut free, border")
+        self.free.setToolTip("Cuts a rectangle around each part, last, so it drops out of the sheet "
+                             "(e.g. a stencil). The border is the distance from the part's edge.")
+        self.free_mm = QDoubleSpinBox()
+        self.free_mm.setRange(0.5, 50)
+        self.free_mm.setValue(5)
+        self.free_mm.setSuffix(" mm")
+        fr_row.addWidget(self.free)
+        fr_row.addWidget(self.free_mm)
+        self.free.toggled.connect(self.on_free_changed)
+        self.free_mm.valueChanged.connect(self.on_free_changed)
+        f.addRow(fr_row)
+        self.burn = QCheckBox("Burn out holes")
+        self.burn.setToolTip("Fills each hole with lines 0.15 mm apart instead of cutting round it. "
+                             "Tested on 7 mil mylar: holes come out open. Masking tape on the back "
+                             "still gives the cleanest stencil.")
+        f.addRow(self.burn)
+        self.spread = QCheckBox("Spread heat (thin film)")
+        self.spread.setToolTip("For thin film like mylar stencils: each hole is followed by one far "
+                               "away, so the thin bridges between holes don't melt.")
+        f.addRow(self.spread)
+        self.air = QCheckBox("Air assist (SmartAIR)")
+        self.air.setChecked(True)
+        self.air.setToolTip("Blows air at the cut: cleaner, faster cuts in acrylic and wood.")
+        f.addRow(self.air)
+        self.autofocus = QCheckBox("Auto focus first (needs the pin)")
+        f.addRow(self.autofocus)
+        sb = QPushButton("Save as material…")
+        sb.clicked.connect(self.save_material)
+        f.addRow(sb)
+        side.addWidget(g)
+
+        # move the head (laser off)
+        g = QGroupBox("Move head (laser off)")
+        grid = QGridLayout(g)
+        self.jog_step = QComboBox()
+        self.jog_step.addItems(["0.5", "1", "5", "10", "50", "100"])
+        self.jog_step.setCurrentText("10")
+        self.jog_buttons = []
+        for text, r, c, dx, dy in (("↑", 0, 1, 0, -1), ("←", 1, 0, -1, 0),
+                                   ("→", 1, 2, 1, 0), ("↓", 2, 1, 0, 1)):
+            b = QPushButton(text)
+            b.setFixedSize(44, 34)
+            b.setToolTip("Move the head by the step (↑ = towards the back)")
+            b.clicked.connect(lambda _=False, dx=dx, dy=dy: self.jog(dx, dy))
+            grid.addWidget(b, r, c)
+            self.jog_buttons.append(b)
+        home = QPushButton("0,0")
+        home.setFixedSize(44, 34)
+        home.setToolTip("Move the head to the 0 point (back left)")
+        home.clicked.connect(lambda: self.move_head(0, 0))
+        grid.addWidget(home, 1, 1)
+        self.jog_buttons.append(home)
+        grid.addWidget(QLabel("step mm"), 0, 3)
+        grid.addWidget(self.jog_step, 1, 3)
+        self.head_text = QLabel("head: –")
+        g.setToolTip("Arrow keys move the head (Shift = 10x); presses in a row are sent as "
+                     "one move. Double-click the bed, or right-click → Move head here, to send "
+                     "it to that spot.")
+        grid.addWidget(self.head_text, 2, 3)
+        side.addWidget(g)
+
+        side.addStretch(1)
+        panel = QWidget()
+        panel.setLayout(side)
+        scroll = QScrollArea()
+        scroll.setWidget(panel)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        # the always-visible foot: status, Send, Frame, Save
+        foot = QVBoxLayout()
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        foot.addWidget(self.status)
+        self.send_btn = QPushButton("Send to laser")
+        self.send_btn.setMinimumHeight(40)
+        self.send_btn.setStyleSheet("font-weight: bold")
+        self.send_btn.clicked.connect(self.send)
+        foot.addWidget(self.send_btn)
+        row = QHBoxLayout()
+        fr = QPushButton("Frame (laser off)")
+        fr.setToolTip("Sends a job that only moves the head around each part's outline, "
+                      "with 0 % power. Turn on the red pointer to see it on the material.")
+        fr.clicked.connect(self.frame)
+        self.travel_buttons = [fr]
+        sv = QPushButton("Save .gcc file…")
+        sv.setToolTip("The job as a file: works with or without the laser connected.")
+        sv.clicked.connect(self.save_job)
+        self.save_btn = sv
+        info = QPushButton("Laser info")
+        info.setToolTip("Ask the laser for its settings line (firmware, interface, offsets).")
+        info.clicked.connect(self.ask_info)
+        self.info_btn = info
+        for w in (fr, sv, info):
+            row.addWidget(w)
+        foot.addLayout(row)
+        self.info = QLabel("")
+        self.info.setWordWrap(True)
+        self.info.setVisible(False)
+        self.info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        foot.addWidget(self.info)
+
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0)
+        rv.addWidget(scroll, 1)
+        rv.addLayout(foot)
+        right.setFixedWidth(400)
+        h = QHBoxLayout(self)
+        h.setContentsMargins(6, 6, 6, 6)
+        h.addWidget(self.view, 1)
+        h.addWidget(right)
+
+        # Arrow keys jog the head (Shift = 10x the step), collected into one
+        # move; on this page only (WidgetWithChildren), never the mill's.
+        for key, dx, dy in (("Left", -1, 0), ("Right", 1, 0), ("Up", 0, -1), ("Down", 0, 1)):
+            for mod, k in (("", 1), ("Shift+", 10)):
+                a = QAction(self)
+                a.setShortcut(QKeySequence(mod + key))
+                a.setShortcutContext(Qt.WidgetWithChildrenShortcut)
+                a.triggered.connect(lambda _=False, dx=dx * k, dy=dy * k: self.jog(dx, dy))
+                self.addAction(a)
+        for key, fn in ((QKeySequence.Delete, self.delete), (QKeySequence("R"), self.rotate)):
+            a = QAction(self)
+            a.setShortcut(key)
+            a.setShortcutContext(Qt.WidgetWithChildrenShortcut)
+            a.triggered.connect(fn)
+            self.addAction(a)
+
+        # live head marker
+        hp = QPainterPath()
+        hp.addEllipse(QPointF(0, 0), 4, 4)
+        for a, b in (((-9, 0), (-2, 0)), ((2, 0), (9, 0)), ((0, -9), (0, -2)), ((0, 2), (0, 9))):
+            hp.moveTo(*a)
+            hp.lineTo(*b)
+        self.head = QGraphicsPathItem(hp)
+        self.head.setPen(QPen(QColor("#ff6b4a"), 0.8))
+        self.head.setZValue(50)
+        self.head.setVisible(False)
+        self.scene.addItem(self.head)
+        self.head_label = QGraphicsSimpleTextItem("")
+        self.head_label.setBrush(QColor("#ff6b4a"))
+        self.head_label.setScale(0.35)
+        self.head_label.setZValue(50)
+        self.head_label.setVisible(False)
+        self.scene.addItem(self.head_label)
+        self.jog_marker = QGraphicsPathItem(hp)     # where the head is going
+        self.jog_marker.setPen(QPen(QColor("#ff6b4a"), 0.5, Qt.DashLine))
+        self.jog_marker.setZValue(49)
+        self.jog_marker.setVisible(False)
+        self.scene.addItem(self.jog_marker)
+
+        self.sender_obj = _Sender(self)
+        self.sender_obj.done.connect(self.on_sent)
+        self.sender_obj.info.connect(self.on_info)
+        self.jog_timer = QTimer(self)
+        self.jog_timer.setSingleShot(True)
+        self.jog_timer.timeout.connect(self.send_move)
+        # Both timers run only while the page is on screen.
+        self.status_timer = QTimer(self)
+        self.status_timer.timeout.connect(self.refresh_status)
+        self.head_timer = QTimer(self)
+        self.head_timer.timeout.connect(self.refresh_head)
+
+        self.mats = load_materials()
+        self.material.addItems(list(self.mats))
+        self.material.setCurrentText("acrylic-3mm")
+        self.update_sheet()
+        self.on_selection()
+
+    # ---------- visibility: no polling while hidden ----------
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.refresh_status()
+        self.status_timer.start(1500)
+        self.head_timer.start(HEAD_POLL_MS)
+
+    def hideEvent(self, e):
+        self.status_timer.stop()
+        self.head_timer.stop()
+        super().hideEvent(e)
+
+    # ---------- bed ----------
+    def draw_bed(self):
+        bed = QGraphicsRectItem(0, 0, BED_W, BED_H)
+        bed.setBrush(QColor("#12161b"))
+        bed.setPen(QPen(QColor("#39424c"), 0))
+        bed.setZValue(-10)
+        self.scene.addItem(bed)
+        for x in range(0, int(BED_W) + 1, 10):
+            ln = self.scene.addLine(x, 0, x, BED_H, QPen(QColor("#2b323b") if x % 100 == 0
+                                                         else QColor("#181d23"), 0))
+            ln.setZValue(-9)
+        for y in range(0, int(BED_H) + 1, 10):
+            ln = self.scene.addLine(0, y, BED_W, y, QPen(QColor("#2b323b") if y % 100 == 0
+                                                         else QColor("#181d23"), 0))
+            ln.setZValue(-9)
+        for x in range(0, int(BED_W) + 1, 100):
+            t = self.scene.addSimpleText(str(x))
+            t.setScale(0.5); t.setPos(x - 3, -12); t.setBrush(QColor("#6b7682"))
+        for y in range(100, int(BED_H) + 1, 100):
+            t = self.scene.addSimpleText(str(y))
+            t.setScale(0.5); t.setPos(-14, y - 4); t.setBrush(QColor("#6b7682"))
+        self.ruler_zones = []
+        for rect in ((0, 0, BED_W, RULER_Y), (0, RULER_Y, RULER_X, BED_H - RULER_Y)):
+            z = self.scene.addRect(*rect, QPen(Qt.NoPen),
+                                   QBrush(QColor(200, 200, 200, 70), Qt.BDiagPattern))
+            z.setZValue(-8)
+            z.setToolTip("The laser's ruler: cuts here hit the ruler, not the material")
+            self.ruler_zones.append(z)
+        o = self.scene.addEllipse(-3, -3, 6, 6, QPen(QColor("#ff4d4d"), 0), QBrush(QColor("#ff4d4d")))
+        o.setToolTip("Laser 0 point (back left)")
+        self.sheet_item = QGraphicsRectItem()
+        self.sheet_item.setBrush(QColor(180, 118, 60, 50))
+        self.sheet_item.setPen(QPen(QColor("#b4763c"), 0, Qt.DashLine))
+        self.sheet_item.setZValue(-8)
+        self.scene.addItem(self.sheet_item)
+
+    def update_sheet(self):
+        self.sheet_item.setRect(0, 0, self.sheet_w.value(), self.sheet_h.value())
+        self.check()
+
+    def snap_mm(self) -> float:
+        return [0, 0.5, 1, 5, 10][self.snap.currentIndex()]
+
+    def snap_up(self, v: float) -> float:
+        """``v`` on the snap grid, never below it: a part put just clear of
+        the ruler must not snap back onto it."""
+        s = self.snap_mm()
+        return math.ceil(v / s - 1e-9) * s if s > 0 else v
+
+    # ---------- parts ----------
+    def open_files(self):
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Add parts", str(Path.home()), "Drawings and saved jobs (*.dxf *.svg *.gcc)")
+        self.add_files(files)
+
+    def add_files(self, files):
+        errors, new, kept = [], [], []
+        for fn in files:
+            try:
+                if Path(fn).suffix.lower() == ".gcc":
+                    kept.extend(load_gcc_parts(Path(fn)))  # keep their bed positions
+                else:
+                    new.append(load_part(Path(fn)))
+            except Exception as e:  # noqa: BLE001 - show any import problem to the user
+                errors.append(f"{Path(fn).name}: {e}")
+        for p in kept:
+            self._add_item(p)
+        self.add_parts(new)
+        if kept and not new:
+            self.scene.clearSelection()
+            self.items[-1].setSelected(True)
+        if errors:
+            self.show_notes("Could not import:\n" + "\n".join(errors), warn=True)
+        self.check()
+
+    def add_parts(self, new: list[Part]):
+        """New parts go just below what is already on the bed, lined up with
+        its left edge, clear of the rulers (and of the cut-free border)."""
+        if not new:
+            return
+        existing = [it.part for it in self.items]
+        gap, m = self.gap.value(), self.free_margin()
+        x0 = self.snap_up(min((p.x for p in existing), default=RULER_X + m))
+        y0 = self.snap_up(max((p.y + p.size()[1] + m for p in existing),
+                              default=RULER_Y - gap) + gap + m)
+        arrange(new, BED_W - x0, BED_H - y0, gap + 2 * m)
+        for p in new:
+            w, h = p.size()
+            p.x = min(p.x + x0, BED_W - w)
+            p.y = min(p.y + y0, max(0.0, BED_H - h))
+            self._add_item(p)
+        self.scene.clearSelection()
+        self.items[-1].setSelected(True)
+        self.check()
+
+    def add_board_stencil(self):
+        """The loaded board's paste stencil, ready for mylar."""
+        from gerber2rml.engine.gcc_spirit.board import stencil_part
+        from gerber2rml.engine.stencil import StencilError
+        got = self.board()
+        if not got:
+            self.show_notes("Open a KiCad Gerber folder first (File → Open): the stencil is "
+                            "made from its paste and Edge.Cuts layers.", warn=True)
+            return None
+        folder, name = got
+        try:
+            part, notes = stencil_part(folder, name=f"{name} stencil" if name else None)
+        except (StencilError, ValueError, OSError) as e:
+            self.show_notes(str(e), warn=True)
+            return None
+        if materials.STENCIL_MATERIAL in self.mats:
+            self.material.setCurrentText(materials.STENCIL_MATERIAL)
+        self.free.setChecked(True)
+        self.add_parts([part])
+        self.show_notes("\n".join(notes), warn=len(notes) > 1)
+        return part
+
+    def show_notes(self, text, warn=False):
+        self.notes.setText(text)
+        self.notes.setStyleSheet(f"color: {'#f0a33c' if warn else '#98a2ac'}")
+        self.notes.setVisible(bool(text))
+
+    def _add_item(self, p):
+        it = PartItem(p, self)
+        self.scene.addItem(it)
+        self.items.append(it)
+
+    def selected(self) -> list[PartItem]:
+        try:
+            return [it for it in self.items if it.isSelected()]
+        except RuntimeError:            # the scene's items die before it does
+            return []
+
+    def on_selection(self):
+        if not shiboken_valid(self.sx):
+            return                      # torn down
+        sel = self.selected()
+        enabled = len(sel) == 1
+        for w in (self.sx, self.sy, self.mode):
+            w.setEnabled(enabled)
+        self.rot_btn.setEnabled(bool(sel))
+        if not enabled:
+            self.sel_name.setText(f"{len(sel)} selected" if sel else "– (click a part)")
+            self.sel_size.setText("")
+            return
+        it = sel[0]
+        self._syncing = True
+        self.sel_name.setText(it.part.name)
+        w, h = it.part.size()
+        self.sel_size.setText(f"{w:.1f} × {h:.1f} mm")
+        self.sx.setValue(it.part.x)
+        self.sy.setValue(it.part.y)
+        self.mode.setCurrentIndex({"cut": 0, "score": 1, "colour": 2}[it.part.mode])
+        self._syncing = False
+
+    def on_part_moved(self, it):
+        sel = self.selected()
+        if len(sel) == 1 and sel[0] is it:
+            self._syncing = True
+            self.sx.setValue(it.part.x)
+            self.sy.setValue(it.part.y)
+            self._syncing = False
+        self.check()
+
+    def on_xy_edit(self):
+        if self._syncing:
+            return
+        sel = self.selected()
+        if len(sel) == 1:
+            sel[0].setPos(self.sx.value(), self.sy.value())
+
+    def on_mode(self, idx):
+        if self._syncing:
+            return
+        for it in self.selected():
+            it.part.mode = ["cut", "score", "colour"][idx]
+            it.rebuild()
+        self.check()
+
+    def rotate(self):
+        for it in self.selected():
+            it.part.rot = (it.part.rot + 90) % 360
+            it.rebuild()
+            it.setPos(it.part.x, it.part.y)  # re-clamp to the bed
+            it.update()
+        self.on_selection()
+        self.check()
+
+    def duplicate(self):
+        for it in self.selected():
+            p = it.part
+            q = Part(p.name, p.raw, p.mode, p.x, p.y, p.rot)
+            w, _h = q.size()
+            q.x = min(p.x + w + self.gap.value() + 2 * self.free_margin(), BED_W - w)
+            self._add_item(q)
+        self.check()
+
+    def delete(self):
+        for it in self.selected():
+            self.scene.removeItem(it)
+            self.items.remove(it)
+        self.on_selection()
+        self.check()
+
+    def do_arrange(self):
+        parts = [it.part for it in self.items]
+        m = self.free_margin()
+        ox, oy = self.snap_up(RULER_X + m), self.snap_up(RULER_Y + m)   # clear of the rulers
+        gap = self.gap.value() + 2 * m
+        if not arrange(parts, self.sheet_w.value() - ox - m, self.sheet_h.value() - oy - m, gap):
+            if not arrange(parts, BED_W - ox - m, BED_H - oy - m, gap):
+                self.show_notes("The parts do not all fit on the bed.", warn=True)
+        for p in parts:
+            p.x += ox
+            p.y += oy
+        for it in self.items:
+            it.rebuild()
+            it.setPos(it.part.x, it.part.y)
+        self.check()
+
+    # ---------- checks ----------
+    def problems(self) -> list[str]:
+        out = []
+        sw, sh = self.sheet_w.value(), self.sheet_h.value()
+        rects = []
+        m = self.free_margin()
+        for it in self.items:
+            w, h = it.part.size()
+            x, y = it.part.x - m, it.part.y - m
+            w, h = w + 2 * m, h + 2 * m
+            if x < -0.01 or y < -0.01:
+                out.append(f"{it.part.name}: the cut-free border runs off the sheet edge")
+            if x < RULER_X - 0.01 or y < RULER_Y - 0.01:
+                out.append(f"{it.part.name} is over the laser's ruler "
+                           f"(keep X ≥ {RULER_X:g}, Y ≥ {RULER_Y:g} mm)")
+            if x + w > sw + 0.01 or y + h > sh + 0.01:
+                out.append(f"{it.part.name} sticks out of the sheet")
+            rects.append((it.part.name, x, y, x + w, y + h))
+        for i, a in enumerate(rects):
+            for b in rects[i + 1:]:
+                if a[1] < b[3] - 0.01 and b[1] < a[3] - 0.01 and a[2] < b[4] - 0.01 \
+                        and b[2] < a[4] - 0.01:
+                    out.append(f"{a[0]} overlaps {b[0]}")
+        return out
+
+    def check(self):
+        if hasattr(self, "status"):
+            self.refresh_status()
+
+    # ---------- the laser ----------
+    def find_node(self):
+        """(node or None, words for the status line). Reads sysfs only."""
+        lasers = [l for l in device.find_lasers() if l["is_gcc"]]
+        if not lasers:
+            if sys.platform == "win32":
+                return None, ("Laser: not reachable from here on Windows (GCC's driver owns "
+                              "it). Save a .gcc file instead.")
+            return None, "Laser not connected (switch it on, USB in). Save .gcc still works."
+        node = lasers[0]["node"]
+        if not _writable(node):
+            return None, (f"Laser found ({node}) but no permission to write it: install the "
+                          f"udev rule ({device.UDEV_PATH}), then replug.")
+        return node, f"Laser ready ({node})"
+
+    def refresh_status(self):
+        self.node, self.node_note = self.find_node()
+        probs = self.problems()
+        msg = self.node_note
+        if not self.items:
+            msg += "\nAdd parts, or Board stencil, to start."
+        if probs:
+            msg += "\n⚠ " + "\n⚠ ".join(probs[:5])
+        self.status.setText(msg)
+        have = bool(self.items)
+        self.send_btn.setEnabled(have and self.node is not None and not self.sending)
+        self.save_btn.setEnabled(have)
+        self.info_btn.setEnabled(self.node is not None)
+        for b in self.jog_buttons:
+            b.setEnabled(self.node is not None)
+        for b in self.travel_buttons:
+            b.setEnabled(have and self.node is not None)
+        self.stencil_btn.setEnabled(bool(self.board()))
+        if self.node is None:
+            self.head.setVisible(False)
+            self.head_label.setVisible(False)
+
+    def refresh_head(self):
+        """Ask where the head is, quietly: no answer (a job running, or one
+        being written) keeps the last position."""
+        if not self.node or self.sending:
+            return
+        try:
+            raw = device.read_status(self.node, timeout=0.15, wait=False)
+        except OSError:
+            raw = None
+        st = device.parse_status(raw) if status_answer_ok(raw) else None
+        if st is None:
+            self.head_busy = True if self.head_pos is not None else self.head_busy
+            return
+        self.head_pos, self.head_busy = (st["x"], st["y"]), st["moving"]
+        self.head_text.setText(f"X {st['x']:.1f}\nY {st['y']:.1f}" + ("\nbusy" if st["moving"] else ""))
+        self.head.setPos(st["x"], st["y"])
+        if self.jog_target and not self.jog_timer.isActive() and \
+                abs(st["x"] - self.jog_target[0]) < 0.1 and abs(st["y"] - self.jog_target[1]) < 0.1:
+            self.jog_marker.setVisible(False)
+        self.head_label.setText(f"head X {st['x']:.1f}  Y {st['y']:.1f}"
+                                + ("  busy" if st["moving"] else ""))
+        self.head_label.setPos(st["x"] + 6, st["y"] + 4)
+        self.head.setVisible(True)
+        self.head_label.setVisible(True)
+
+    def jog(self, dx, dy):
+        if not self.node:
+            return
+        base = self.jog_target if (self.jog_target and self.head_busy) else self.head_pos
+        if self.jog_timer.isActive() and self.jog_target:
+            base = self.jog_target          # presses in a row add up
+        if base is None:
+            self.status.setText(self.node_note + "\nNo head position from the laser yet.")
+            return
+        step = float(self.jog_step.currentText())
+        self.move_head(base[0] + dx * step, base[1] + dy * step, wait=True)
+
+    def move_head(self, x, y, wait=False):
+        """wait: collect quick presses and send ONE move (each move is a job,
+        and the laser beeps after every job; it can't run a job that is still open)."""
+        if not self.node:
+            return
+        x = min(max(0.0, x), BED_W)
+        y = min(max(0.0, y), BED_H)
+        self.jog_target = (x, y)
+        self.jog_marker.setPos(x, y)
+        self.jog_marker.setVisible(True)
+        if wait:
+            self.jog_timer.start(JOG_COLLECT_MS)
+        else:
+            self.jog_timer.stop()
+            self.send_move()
+
+    def cancel_pending(self) -> bool:
+        """Escape: drop a collected move not yet sent. True if there was one.
+        (A job the laser has is stopped on its panel: there is no known
+        USB stop.)"""
+        if self.jog_timer.isActive():
+            self.jog_timer.stop()
+            self.jog_marker.setVisible(False)
+            self.jog_target = self.head_pos
+            return True
+        return False
+
+    def _in_thread(self, job: bytes, ok_msg: str | None):
+        node = self.node
+
+        def work():
+            try:
+                device.send(job, node)
+                if ok_msg:
+                    self.sender_obj.done.emit(ok_msg, True)
+            except Exception as e:  # noqa: BLE001
+                self.sender_obj.done.emit(str(e), False)
+
+        _start(work)
+
+    def send_move(self):
+        if not self.node or not self.jog_target:
+            return
+        self._in_thread(build_move_job(*self.jog_target), None)
+
+    def ask_info(self):
+        if not self.node:
+            return
+        node = self.node
+        self.info_btn.setEnabled(False)
+
+        def work():
+            try:
+                fields = device.machine_settings(node)
+                line = ", ".join(f for f in fields if f) if fields else ""
+                if not fields:
+                    text = "The laser did not answer (busy with a job?)."
+                elif not all(32 <= ord(c) < 127 for c in line):
+                    # somebody else's (binary) answer: not ours to show
+                    text = "The answer was garbled (another program asking?). Try again."
+                else:
+                    text = "Laser: " + line
+            except Exception as e:  # noqa: BLE001
+                text = f"Laser info failed: {e}"
+            self.sender_obj.info.emit(text)
+
+        _start(work)
+
+    def on_info(self, text):
+        self.info.setText(text)
+        self.info.setVisible(True)
+        self.info_btn.setEnabled(self.node is not None)
+
+    # ---------- settings ----------
+    def on_material(self, name):
+        m = self.mats.get(name)
+        if not m:
+            return
+        self._syncing = True
+        for op in ("cut", "score"):
+            s = m.get(op, m["cut"])
+            pw, sp, ppi = self.spins[op]
+            pw.setValue(s["power"]); sp.setValue(s["speed"]); ppi.setValue(int(s["ppi"]))
+        self.kerf.setValue(float(m.get("kerf", 0.0)))
+        self.spread.setChecked(bool(m.get("spread", m.get("spread_heat", False))))
+        self._syncing = False
+        self.verified.setText("✔ tested settings" if m.get("verified") else
+                              "⚠ untested guess: try on a scrap first")
+        self.verified.setStyleSheet("color: #52c98a" if m.get("verified") else "color: #f0a33c")
+
+    def free_margin(self) -> float:
+        free = getattr(self, "free", None)
+        return self.free_mm.value() if free is not None and free.isChecked() else 0.0
+
+    def on_free_changed(self, *_):
+        for it in self.items:
+            it.rebuild()
+        self.check()
+
+    def on_setting_edit(self):
+        if not self._syncing:
+            self.verified.setText("✎ edited (not saved)")
+            self.verified.setStyleSheet("color: #98a2ac")
+
+    def settings(self) -> dict[str, PenSetting]:
+        return {op: PenSetting(pw.value(), sp.value(), ppi.value())
+                for op, (pw, sp, ppi) in self.spins.items()}
+
+    def save_material(self):
+        name, ok = QInputDialog.getText(self, "Save material", "Name (e.g. acrylic-4mm):",
+                                        text=self.material.currentText())
+        if not ok or not name.strip():
+            return
+        tested = dialogs.confirm(self, "Mark as tested?",
+                                 "Have these settings cut well on this laser? Tested presets "
+                                 "are shown with a tick.", "Yes, tested")
+        s = self.settings()
+        preset = {"verified": tested, "kerf": self.kerf.value(), "spread": self.spread.isChecked()}
+        for op in ("cut", "score"):
+            preset[op] = {"power": s[op].power, "speed": s[op].speed, "ppi": s[op].ppi}
+        save_material(name.strip(), preset)
+        self.mats = load_materials()
+        self.material.blockSignals(True)
+        self.material.clear()
+        self.material.addItems(list(self.mats))
+        self.material.blockSignals(False)
+        self.material.setCurrentText(name.strip())
+        self.on_material(name.strip())
+
+    # ---------- output ----------
+    def build(self) -> bytes | None:
+        if not self.items:
+            return None
+        try:
+            return make_job([it.part for it in self.items], self.settings(), self.passes.value(),
+                            name=self.items[0].part.name[:30], autofocus=self.autofocus.isChecked(),
+                            air=self.air.isChecked(), kerf=self.kerf.value(),
+                            spread=self.spread.isChecked(), free_margin=self.free_margin(),
+                            burn_holes=0.15 if self.burn.isChecked() else 0.0,
+                            bed=(BED_W, BED_H))
+        except ValueError as e:
+            dialogs.report_error(self, "The job could not be built", e,
+                                 "Check the parts and the laser settings.")
+            return None
+
+    def save_job(self):
+        job = self.build()
+        if job is None:
+            return
+        fn, _ = QFileDialog.getSaveFileName(self, "Save job", str(Path.home() / "job.gcc"),
+                                            "GCC job (*.gcc)")
+        if fn:
+            Path(fn).write_bytes(job)
+            self.show_notes(f"Saved {fn}")
+
+    def confirm_text(self) -> str:
+        probs = self.problems()
+        s = self.settings()
+        ops = sorted({op for it in self.items for op in it.part.local()})
+        text = f"{len(self.items)} part(s) → {self.node}\n\n"
+        text += f"material: {self.material.currentText()}\n"
+        for op in ("score", "cut"):
+            if op in ops:
+                text += f"{op}: power {s[op].power:g} %, speed {s[op].speed:g} %, {s[op].ppi} ppi\n"
+        text += f"passes: {self.passes.value()}\n"
+        if probs:
+            text += "\nWarnings:\n" + "\n".join(probs) + "\n"
+        text += ("\n⚠ The laser STARTS BY ITSELF as soon as the job arrives.\n"
+                 "Before you click Yes: material in, focused, exhaust on, lid closed.")
+        return text
+
+    def send(self):
+        if not self.node:
+            return
+        job = self.build()
+        if job is None:
+            return
+        if not dialogs.confirm(self, "Send to the CO2 laser?", self.confirm_text(),
+                               "Send: it starts by itself"):
+            return
+        self.sending = True
+        self.send_btn.setEnabled(False)
+        self.send_btn.setText("Sending…")
+        self._in_thread(job, "Sent. The laser starts by itself.")
+
+    def send_travel(self, job: bytes, what: str):
+        if not self.node:
+            self.show_notes("The laser is not connected.", warn=True)
+            return
+        self._in_thread(job, f"{what} sent: the head moves by itself, laser off. "
+                             "Turn the red pointer on to see it.")
+
+    def point_here(self, x, y):
+        self.send_travel(build_travel_job(point_paths(x, y), name="point"),
+                         f"Point at X {x:.0f}, Y {y:.0f} mm")
+
+    def frame(self):
+        if not self.items:
+            return
+        parts = [it.part for it in self.selected()] or [it.part for it in self.items]
+        paths = frame_paths(parts, self.free_margin())
+        self.send_travel(build_travel_job(paths + paths, name="frame"),
+                         f"Frame of {len(parts)} part(s)")
+
+    def on_sent(self, msg, ok):
+        self.sending = False
+        self.send_btn.setText("Send to laser")
+        self.last_message = msg
+        self.refresh_status()
+        if ok:
+            self.show_notes(msg)
+        else:
+            dialogs.report_error(self, "Sending to the CO2 laser failed", msg,
+                                 "Is the laser switched on and the USB cable in? "
+                                 "A job can also be saved as a .gcc file.")

@@ -12,7 +12,8 @@ BUILTIN = {
     "acrylic-4mm": {"verified": False, "kerf": 0.18, "spread": False,
                     "cut": {"power": 100, "speed": 0.4, "ppi": 400},
                     "score": {"power": 25, "speed": 20, "ppi": 400}},
-    "acrylic-5mm": {"verified": False, "kerf": 0.2, "spread": False,
+    # Verified 2026-12: cut through 5 mm cleanly; maybe slightly slow, try 0.35.
+    "acrylic-5mm": {"verified": True, "kerf": 0.2, "spread": False,
                     "cut": {"power": 100, "speed": 0.3, "ppi": 400},
                     "score": {"power": 25, "speed": 20, "ppi": 400}},
     # Solder paste stencils: 7 mil (0.18 mm) mylar. Masking tape on the back

@@ -62,7 +62,8 @@ def _redirect_output():
 
 def main(argv=None, *, start_on=None, start_dxf=None):
     """``start_on``: a laser job ("traces", "mask", "silk", "stencil") to
-    open the window on, beside the rail - how ``srm-cam-laser`` starts.
+    open the window on, beside the rail - how ``srm-cam-laser`` starts - or
+    "co2", the CO2 laser's page (``srm-cam-co2``).
     ``start_dxf``: a DXF of copper traces to open on the laser page."""
     log = _redirect_output()
     try:
@@ -139,6 +140,9 @@ def main(argv=None, *, start_on=None, start_dxf=None):
         def _laser():
             if start_dxf:
                 w.open_laser_dxf(start_dxf)
+                return
+            if start_on == "co2":
+                w.show_mode("co2")          # srm-cam-co2: the GCC Spirit
                 return
             key = f"laser_{start_on}"
             if w.plan is not None and w.plan.by_key(key) is not None:

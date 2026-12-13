@@ -188,3 +188,27 @@ def _machine_link_present(request, monkeypatch):
         plat, "capabilities",
         lambda platform=None: real(plat.WINDOWS if platform is None else platform))
     yield
+
+
+@pytest.fixture(autouse=True)
+def _no_real_co2_laser(monkeypatch):
+    """No test reaches the GCC Spirit CO2 laser. On a machine with it plugged
+    in, /dev/usb/lp0 IS the laser, and a stray byte can lock it up until it
+    is power-cycled. Discovery finds nothing, and every function that opens
+    a node fails the test instead. A test that wants a laser fakes one."""
+    from gerber2rml.engine.gcc_spirit import device
+
+    def refuse(*_a, **_k):
+        raise AssertionError("a test tried to open the real CO2 laser")
+    monkeypatch.setattr(device, "find_lasers", lambda: [])
+    for name in ("_send", "_read_status", "machine_settings"):
+        monkeypatch.setattr(device, name, refuse)
+    monkeypatch.setattr(device.os, "open", _guarded_open(device.os.open))
+
+
+def _guarded_open(real_open):
+    def guarded(path, *a, **k):
+        if str(path).startswith("/dev/usb/"):
+            raise AssertionError(f"a test tried to open {path}")
+        return real_open(path, *a, **k)
+    return guarded
