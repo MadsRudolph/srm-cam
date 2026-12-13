@@ -238,6 +238,120 @@ def test_laser_info_shows_the_settings_line(app, laser, monkeypatch):
     p.close()
 
 
+# ------------------------------------------------------------ engraving
+MOSFET = Path(__file__).parent / "fixtures" / "mosfet_test"
+
+
+def _is_raster(job: bytes) -> bool:
+    return b"\x1b*r1A" in job and b"\x1b*b1M" in job
+
+
+def test_text_is_engraved_in_a_raster_job(app, laser, monkeypatch):
+    p = page(app)
+    part = p.add_text("AO", 10)
+    assert part is not None and part.mode == "engrave"
+    w, h = part.size()
+    assert 9 < h < 12                                  # capitals 10 mm, O overshoots a bit
+    assert p.problems() == []
+    assert p.send_btn.text() == "Send to laser"        # one job only
+    jobs = p.build_jobs()
+    assert [w for w, _ in jobs] == ["engraving"] and _is_raster(jobs[0][1])
+    assert p.build() is None                           # no cut job
+    asked = []
+    monkeypatch.setattr(co2_page.dialogs, "confirm",
+                        lambda _w, _h, text, _l: asked.append(text) or True)
+    p.send()
+    assert "engrave: power 50 %" in asked[0] and "STARTS BY ITSELF" in asked[0]
+    assert len(laser.sent) == 1 and _is_raster(laser.sent[0][0])
+    p.close()
+
+
+def test_text_button_asks_for_the_text(app, monkeypatch):
+    monkeypatch.setattr(co2_page.QInputDialog, "getText", lambda *a, **k: ("Hej", True))
+    monkeypatch.setattr(co2_page.QInputDialog, "getDouble", lambda *a, **k: (6.0, True))
+    p = page(app)
+    (btn,) = [b for b in p.findChildren(co2_page.QPushButton) if b.text() == "Text…"]
+    btn.click()
+    assert len(p.items) == 1 and p.items[0].part.name == "Hej"
+    p.close()
+
+
+def test_engrave_then_cut_is_sent_in_two_steps(app, laser, monkeypatch):
+    p = page(app)
+    p.add_parts([square()])
+    p.add_text("HI", 8)
+    assert p.send_btn.text() == "Send engraving (1 of 2)"
+    asked = []
+    monkeypatch.setattr(co2_page.dialogs, "confirm",
+                        lambda _w, _h, text, _l: asked.append(text) or True)
+    p.send()
+    assert "step 1 of 2" in asked[-1] and "click Send again" in asked[-1]
+    assert len(laser.sent) == 1 and _is_raster(laser.sent[0][0])
+    assert p.send_btn.text() == "Send cuts (2 of 2)"
+    p.send()
+    assert "step 2 of 2" in asked[-1]
+    assert len(laser.sent) == 2 and decode(laser.sent[1][0]).moves
+    assert not _is_raster(laser.sent[1][0])
+    assert p.send_btn.text() == "Send engraving (1 of 2)"
+    # moving a part after step 1 starts again from the engraving
+    p.send()
+    p.items[0].setPos(p.items[0].part.x + 10, p.items[0].part.y)
+    assert p.send_btn.text() == "Send engraving (1 of 2)"
+    p.close()
+
+
+def test_engrave_and_cut_save_as_two_files(app, tmp_path, monkeypatch):
+    p = page(app)
+    p.add_parts([square()])
+    p.add_text("X", 5)
+    out = tmp_path / "j.gcc"
+    monkeypatch.setattr(co2_page.QFileDialog, "getSaveFileName", lambda *a, **k: (str(out), ""))
+    p.save_job()
+    assert decode(out.read_bytes()).moves
+    assert _is_raster((tmp_path / "j-engrave.gcc").read_bytes())
+    assert "engraving first" in p.notes.text()
+    p.close()
+
+
+def test_lines_box_sets_a_part_to_engrave(app, laser):
+    p = page(app)
+    p.add_parts([square()])
+    p.scene.clearSelection()
+    p.items[0].setSelected(True)
+    p.mode.setCurrentIndex(co2_page.MODES.index("engrave"))
+    assert p.items[0].part.mode == "engrave"
+    assert [w for w, _ in p.build_jobs()] == ["engraving"]
+    p.close()
+
+
+def test_engravings_far_apart_are_warned(app, laser):
+    p = page(app)
+    p.add_text("A", 5)
+    p.add_text("B", 5)
+    p.items[1].setPos(600, 400)
+    assert any("sweeps" in s for s in p.problems())
+    p.close()
+
+
+def test_board_silk_is_engraved_with_its_outline_a_guide(app, laser):
+    p = page(app, board=lambda: (MOSFET, "buck"))
+    assert p.silk_btn.isEnabled()
+    part = p.add_board_silk()
+    assert part is not None and "silkscreen shapes" in p.notes.text()
+    assert set(part.local()) == {"engrave", "guide"}
+    assert p.problems() == []
+    assert [w for w, _ in p.build_jobs()] == ["engraving"]
+    p.close()
+
+
+def test_board_silk_without_a_board(app):
+    p = page(app)
+    assert not p.silk_btn.isEnabled()
+    assert p.add_board_silk() is None
+    assert "Gerber folder" in p.notes.text()
+    p.close()
+
+
 # ------------------------------------------------------------ in the window
 @pytest.fixture
 def win(app, monkeypatch, tmp_path):

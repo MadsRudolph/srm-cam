@@ -5,6 +5,13 @@ was tested on the laser: place DXF parts (SVG with the optional svgelements)
 on the 740 x 460 mm bed, pick a material, Send. A loaded KiCad board's paste
 stencil goes on in one click (``Board stencil``), set up for 7 mil mylar.
 
+Engraving: a part whose lines are set to "Engrave (fill)", a line of text, or
+the loaded board's silkscreen (``Board silk``) is filled in a raster job
+(engine/gcc_spirit/raster.py), trimmed to the art because the laser sweeps the
+whole bitmap. It is a job of its own: with cuts as well, Send sends the
+engraving first and the cuts as a second step, so the parts are still held
+in the sheet while they are engraved.
+
 Facts about the laser this page is built on (2026-12):
 
 * Y = 0 is the BACK of the bed; the bed's rulers lie along the back and left
@@ -24,7 +31,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import sys
 import threading
 from pathlib import Path
 
@@ -38,18 +44,23 @@ from PySide6.QtWidgets import (
 )
 
 from gerber2rml.engine.gcc_spirit import BED_MM, device, materials
-from gerber2rml.gui2 import dialogs
+from gerber2rml import platform as plat
+from gerber2rml.gui2 import dialogs, theme
 from gerber2rml.engine.gcc_spirit.job import (
     PenSetting, build_move_job, build_travel_job, point_paths)
 from gerber2rml.engine.gcc_spirit.layout import (
-    Part, arrange, frame_paths, load_gcc_parts, load_part, make_job)
+    ENGRAVE, GUIDE, VECTOR_OPS, Part, arrange, frame_paths, load_gcc_parts, load_part,
+    make_job)
+from gerber2rml.engine.gcc_spirit.raster import DEFAULT_ENGRAVE, engrave_box, engrave_job
 
 BED_W, BED_H = BED_MM
 # The bed's own rulers lie along the back (Y = 0) and left (X = 0) edges: a
 # cut there lands on the ruler, not the material (seen 2026-12-13). Measured
 # on the laser: material pushed against them starts at X ~ -0.3, Y ~ 2.8 mm.
 RULER_X, RULER_Y = 1.0, 3.5
-OP_COLOUR = {"cut": QColor("#ff4d4d"), "score": QColor("#4ea8ff")}
+OP_COLOUR = {"cut": QColor(theme.DANGER), "score": QColor(theme.LIVE),
+             ENGRAVE: QColor(theme.FIXTURE), GUIDE: QColor(theme.OUTLINE)}
+MODES = ["cut", "score", "colour", ENGRAVE]     # the Lines box, in its order
 SETTINGS = ("SRM-CAM", "co2-laser")
 HEAD_POLL_MS = 250
 JOG_COLLECT_MS = 700
@@ -109,6 +120,31 @@ def save_material(name: str, preset: dict) -> None:
     cfg.sync()
 
 
+def text_part(text: str, height_mm: float) -> Part | None:
+    """``text`` as closed outlines (bold sans, capitals ``height_mm`` tall),
+    a Part set to engrave: the glyphs are filled even-odd, so the inside of
+    an O stays."""
+    from PySide6.QtGui import QFont, QFontMetricsF, QTransform
+    font = QFont("Sans Serif")
+    font.setPixelSize(200)
+    font.setBold(True)
+    path = QPainterPath()
+    path.addText(0, 0, font, text)
+    cap = QFontMetricsF(font).capHeight() or 140.0
+    k = height_mm / cap
+    rings = []
+    for poly in path.toSubpathPolygons(QTransform.fromScale(k, k)):
+        pts = [(q.x(), q.y()) for q in poly]
+        if len(pts) < 3:
+            continue
+        if pts[0] != pts[-1]:
+            pts.append(pts[0])
+        rings.append(pts)
+    if not rings:
+        return None
+    return Part(text[:30], {ENGRAVE: rings}, mode=ENGRAVE)
+
+
 # ---------------------------------------------------------------- the bed
 class PartItem(QGraphicsPathItem):
     def __init__(self, part: Part, page: "Co2Page"):
@@ -118,7 +154,7 @@ class PartItem(QGraphicsPathItem):
         self.setFlags(QGraphicsItem.ItemIsMovable | QGraphicsItem.ItemIsSelectable
                       | QGraphicsItem.ItemSendsGeometryChanges)
         self.label = QGraphicsSimpleTextItem(part.name, self)
-        self.label.setBrush(QColor("#98a2ac"))
+        self.label.setBrush(QColor(theme.TEXT_3))
         self.label.setScale(0.35)
         self.rebuild()
         self.setPos(part.x, part.y)
@@ -137,6 +173,7 @@ class PartItem(QGraphicsPathItem):
         self.setPen(QPen(Qt.NoPen))
         for op, pls in self.part.local().items():
             qp = QPainterPath()
+            qp.setFillRule(Qt.OddEvenFill)          # engraving: the inside of an O stays clear
             for pl in pls:
                 qp.moveTo(*pl[0])
                 for pt in pl[1:]:
@@ -144,7 +181,13 @@ class PartItem(QGraphicsPathItem):
             child = QGraphicsPathItem(qp, self)
             pen = QPen(OP_COLOUR[op], 0)
             pen.setCosmetic(True)
-            pen.setWidthF(1.5)
+            pen.setWidthF(1.0 if op in (ENGRAVE, GUIDE) else 1.5)
+            if op == GUIDE:
+                pen.setStyle(Qt.DotLine)            # placed by, never burned
+            if op == ENGRAVE:
+                fill = QColor(OP_COLOUR[op])
+                fill.setAlpha(150)
+                child.setBrush(fill)
             child.setPen(pen)
             child.setAcceptedMouseButtons(Qt.NoButton)
             self.children_paths.append(child)
@@ -162,7 +205,7 @@ class PartItem(QGraphicsPathItem):
 
     def paint(self, painter, option, widget=None):
         w, h = self.part.size()
-        pen = QPen(QColor("#f0a33c") if self.isSelected() else QColor(0, 0, 0, 0))
+        pen = QPen(QColor(theme.CAUTION) if self.isSelected() else QColor(0, 0, 0, 0))
         pen.setCosmetic(True)
         pen.setWidthF(1.5)
         pen.setStyle(Qt.DashLine)
@@ -197,7 +240,7 @@ class BedView(QGraphicsView):
         self.setRenderHint(QPainter.Antialiasing)
         self.setDragMode(QGraphicsView.RubberBandDrag)
         self.setAcceptDrops(True)
-        self.setBackgroundBrush(QColor("#08090b"))
+        self.setBackgroundBrush(QColor(theme.INK))
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setFrameShape(QFrame.NoFrame)
@@ -266,6 +309,8 @@ class Co2Page(QWidget):
         self.jog_target = None    # where the last move was sent
         self.sending = False
         self.last_message = ""
+        self._engraved_for = None  # parts the engraving was sent for (step 1 of 2)
+        self._eng_cache = (None, None)
 
         self.scene = QGraphicsScene(-20, -20, BED_W + 40, BED_H + 40)
         self.draw_bed()
@@ -288,9 +333,20 @@ class Co2Page(QWidget):
         self.stencil_btn.setToolTip("The loaded board's solder-paste stencil, set up for 7 mil "
                                     "mylar: paste holes cut, board outline marked, cut free.")
         self.stencil_btn.clicked.connect(self.add_board_stencil)
+        self.silk_btn = QPushButton("Board silk")
+        self.silk_btn.setToolTip("The loaded board's top silkscreen, engraved (filled). Its "
+                                 "outline is a dotted guide to place it by: never burned.")
+        self.silk_btn.clicked.connect(lambda _=False: self.add_board_silk())
+        text_btn = QPushButton("Text…")
+        text_btn.setToolTip("A line of text to engrave (filled).")
+        text_btn.clicked.connect(lambda _=False: self.add_text())
         row = QHBoxLayout()
         row.addWidget(b)
+        row.addWidget(text_btn)
+        side.addLayout(row)
+        row = QHBoxLayout()
         row.addWidget(self.stencil_btn)
+        row.addWidget(self.silk_btn)
         side.addLayout(row)
         row = QHBoxLayout()
         for text, fn in (("Arrange", self.do_arrange), ("Duplicate", self.duplicate),
@@ -317,7 +373,8 @@ class Co2Page(QWidget):
         self.rot_btn = QPushButton("Rotate 90°")
         self.rot_btn.clicked.connect(self.rotate)
         self.mode = QComboBox()
-        self.mode.addItems(["Cut everything", "Score everything", "By colour (blue = score)"])
+        self.mode.addItems(["Cut everything", "Score everything", "By colour (blue = score)",
+                            "Engrave (fill)"])
         self.mode.currentIndexChanged.connect(self.on_mode)
         self.sel_size = QLabel("")
         f.addRow("Part", self.sel_name)
@@ -364,7 +421,7 @@ class Co2Page(QWidget):
         pens.setHorizontalSpacing(4)
         for c, text in enumerate(("", "Power %", "Speed %", "PPI")):
             pens.addWidget(QLabel(text), 0, c)
-        for row, op in enumerate(("cut", "score"), 1):
+        for row, op in enumerate(("cut", "score", ENGRAVE), 1):
             pw, sp, ppi = QDoubleSpinBox(), QDoubleSpinBox(), QSpinBox()
             pw.setRange(0, 100); pw.setDecimals(1)
             sp.setRange(0.1, 100); sp.setDecimals(1)
@@ -531,18 +588,18 @@ class Co2Page(QWidget):
             hp.moveTo(*a)
             hp.lineTo(*b)
         self.head = QGraphicsPathItem(hp)
-        self.head.setPen(QPen(QColor("#ff6b4a"), 0.8))
+        self.head.setPen(QPen(QColor(theme.TOOL), 0.8))
         self.head.setZValue(50)
         self.head.setVisible(False)
         self.scene.addItem(self.head)
         self.head_label = QGraphicsSimpleTextItem("")
-        self.head_label.setBrush(QColor("#ff6b4a"))
+        self.head_label.setBrush(QColor(theme.TOOL))
         self.head_label.setScale(0.35)
         self.head_label.setZValue(50)
         self.head_label.setVisible(False)
         self.scene.addItem(self.head_label)
         self.jog_marker = QGraphicsPathItem(hp)     # where the head is going
-        self.jog_marker.setPen(QPen(QColor("#ff6b4a"), 0.5, Qt.DashLine))
+        self.jog_marker.setPen(QPen(QColor(theme.TOOL), 0.5, Qt.DashLine))
         self.jog_marker.setZValue(49)
         self.jog_marker.setVisible(False)
         self.scene.addItem(self.jog_marker)
@@ -580,24 +637,24 @@ class Co2Page(QWidget):
     # ---------- bed ----------
     def draw_bed(self):
         bed = QGraphicsRectItem(0, 0, BED_W, BED_H)
-        bed.setBrush(QColor("#12161b"))
-        bed.setPen(QPen(QColor("#39424c"), 0))
+        bed.setBrush(QColor(theme.BED))
+        bed.setPen(QPen(QColor(theme.BED_EDGE), 0))
         bed.setZValue(-10)
         self.scene.addItem(bed)
         for x in range(0, int(BED_W) + 1, 10):
-            ln = self.scene.addLine(x, 0, x, BED_H, QPen(QColor("#2b323b") if x % 100 == 0
-                                                         else QColor("#181d23"), 0))
+            ln = self.scene.addLine(x, 0, x, BED_H, QPen(QColor(theme.RULE_HI) if x % 100 == 0
+                                                         else QColor(theme.GRID), 0))
             ln.setZValue(-9)
         for y in range(0, int(BED_H) + 1, 10):
-            ln = self.scene.addLine(0, y, BED_W, y, QPen(QColor("#2b323b") if y % 100 == 0
-                                                         else QColor("#181d23"), 0))
+            ln = self.scene.addLine(0, y, BED_W, y, QPen(QColor(theme.RULE_HI) if y % 100 == 0
+                                                         else QColor(theme.GRID), 0))
             ln.setZValue(-9)
         for x in range(0, int(BED_W) + 1, 100):
             t = self.scene.addSimpleText(str(x))
-            t.setScale(0.5); t.setPos(x - 3, -12); t.setBrush(QColor("#6b7682"))
+            t.setScale(0.5); t.setPos(x - 3, -12); t.setBrush(QColor(theme.TEXT_3))
         for y in range(100, int(BED_H) + 1, 100):
             t = self.scene.addSimpleText(str(y))
-            t.setScale(0.5); t.setPos(-14, y - 4); t.setBrush(QColor("#6b7682"))
+            t.setScale(0.5); t.setPos(-14, y - 4); t.setBrush(QColor(theme.TEXT_3))
         self.ruler_zones = []
         for rect in ((0, 0, BED_W, RULER_Y), (0, RULER_Y, RULER_X, BED_H - RULER_Y)):
             z = self.scene.addRect(*rect, QPen(Qt.NoPen),
@@ -605,11 +662,11 @@ class Co2Page(QWidget):
             z.setZValue(-8)
             z.setToolTip("The laser's ruler: cuts here hit the ruler, not the material")
             self.ruler_zones.append(z)
-        o = self.scene.addEllipse(-3, -3, 6, 6, QPen(QColor("#ff4d4d"), 0), QBrush(QColor("#ff4d4d")))
+        o = self.scene.addEllipse(-3, -3, 6, 6, QPen(QColor(theme.DANGER), 0), QBrush(QColor(theme.DANGER)))
         o.setToolTip("Laser 0 point (back left)")
         self.sheet_item = QGraphicsRectItem()
         self.sheet_item.setBrush(QColor(180, 118, 60, 50))
-        self.sheet_item.setPen(QPen(QColor("#b4763c"), 0, Qt.DashLine))
+        self.sheet_item.setPen(QPen(QColor(theme.COPPER), 0, Qt.DashLine))
         self.sheet_item.setZValue(-8)
         self.scene.addItem(self.sheet_item)
 
@@ -694,9 +751,48 @@ class Co2Page(QWidget):
         self.show_notes("\n".join(notes), warn=len(notes) > 1)
         return part
 
+    def add_board_silk(self):
+        """The loaded board's top silkscreen, to engrave, its outline a guide."""
+        from gerber2rml.engine.gcc_spirit.board import silk_part
+        from gerber2rml.engine.silkscreen import SilkError
+        got = self.board()
+        if not got:
+            self.show_notes("Open a KiCad Gerber folder first (File → Open): the silkscreen "
+                            "is read from its F.Silkscreen and Edge.Cuts layers.", warn=True)
+            return None
+        folder, name = got
+        try:
+            part, notes = silk_part(folder, name=f"{name} silk" if name else None)
+        except (SilkError, ValueError, OSError) as e:
+            self.show_notes(str(e), warn=True)
+            return None
+        self.add_parts([part])
+        self.show_notes("\n".join(notes), warn=len(notes) > 1)
+        return part
+
+    def add_text(self, text: str | None = None, height_mm: float | None = None):
+        """A line of text to engrave: capitals ``height_mm`` tall."""
+        if text is None:
+            text, ok = QInputDialog.getText(self, "Engrave text", "Text:")
+            if not ok:
+                return None
+        if not text.strip():
+            return None
+        if height_mm is None:
+            height_mm, ok = QInputDialog.getDouble(self, "Engrave text",
+                                                   "Height of the capitals (mm):", 8, 1, 200, 1)
+            if not ok:
+                return None
+        part = text_part(text.strip(), height_mm)
+        if part is None:
+            self.show_notes("That text has no shapes to engrave.", warn=True)
+            return None
+        self.add_parts([part])
+        return part
+
     def show_notes(self, text, warn=False):
         self.notes.setText(text)
-        self.notes.setStyleSheet(f"color: {'#f0a33c' if warn else '#98a2ac'}")
+        self.notes.setStyleSheet(f"color: {theme.CAUTION if warn else theme.TEXT_3}")
         self.notes.setVisible(bool(text))
 
     def _add_item(self, p):
@@ -729,7 +825,7 @@ class Co2Page(QWidget):
         self.sel_size.setText(f"{w:.1f} × {h:.1f} mm")
         self.sx.setValue(it.part.x)
         self.sy.setValue(it.part.y)
-        self.mode.setCurrentIndex({"cut": 0, "score": 1, "colour": 2}[it.part.mode])
+        self.mode.setCurrentIndex(MODES.index(it.part.mode))
         self._syncing = False
 
     def on_part_moved(self, it):
@@ -752,7 +848,7 @@ class Co2Page(QWidget):
         if self._syncing:
             return
         for it in self.selected():
-            it.part.mode = ["cut", "score", "colour"][idx]
+            it.part.mode = MODES[idx]
             it.rebuild()
         self.check()
 
@@ -820,7 +916,26 @@ class Co2Page(QWidget):
                 if a[1] < b[3] - 0.01 and b[1] < a[3] - 0.01 and a[2] < b[4] - 0.01 \
                         and b[2] < a[4] - 0.01:
                     out.append(f"{a[0]} overlaps {b[0]}")
+        box = self.engrave_area()
+        if box:
+            # the laser sweeps the whole bitmap: engravings far apart take as
+            # long as one the size of the box round them
+            drawn = sum(it.part.size()[0] * it.part.size()[1] for it in self.items
+                        if ENGRAVE in it.part.local())
+            bw, bh = box[2] - box[0], box[3] - box[1]
+            if bw * bh > 4 * drawn + 100:
+                out.append(f"the engraving sweeps {bw:.0f} × {bh:.0f} mm: engravings far "
+                           f"apart take as long as one that big. Put them together, or "
+                           f"engrave them one at a time.")
         return out
+
+    def send_text(self) -> str:
+        """The Send button's words: one job, or which of two comes next."""
+        kinds = {op for it in self.items for op in it.part.local()}
+        if ENGRAVE in kinds and (kinds & set(VECTOR_OPS) or self.free_margin() > 0):
+            return ("Send cuts (2 of 2)" if self._engraved_for == self._signature()
+                    else "Send engraving (1 of 2)")
+        return "Send to laser"
 
     def check(self):
         if hasattr(self, "status"):
@@ -831,7 +946,7 @@ class Co2Page(QWidget):
         """(node or None, words for the status line). Reads sysfs only."""
         lasers = [l for l in device.find_lasers() if l["is_gcc"]]
         if not lasers:
-            if sys.platform == "win32":
+            if plat.co2_laser_owned_by_vendor_driver():
                 return None, ("Laser: not reachable from here on Windows (GCC's driver owns "
                               "it). Save a .gcc file instead.")
             return None, "Laser not connected (switch it on, USB in). Save .gcc still works."
@@ -852,6 +967,8 @@ class Co2Page(QWidget):
         self.status.setText(msg)
         have = bool(self.items)
         self.send_btn.setEnabled(have and self.node is not None and not self.sending)
+        if not self.sending:
+            self.send_btn.setText(self.send_text())
         self.save_btn.setEnabled(have)
         self.info_btn.setEnabled(self.node is not None)
         for b in self.jog_buttons:
@@ -859,6 +976,7 @@ class Co2Page(QWidget):
         for b in self.travel_buttons:
             b.setEnabled(have and self.node is not None)
         self.stencil_btn.setEnabled(bool(self.board()))
+        self.silk_btn.setEnabled(bool(self.board()))
         if self.node is None:
             self.head.setVisible(False)
             self.head_label.setVisible(False)
@@ -979,8 +1097,8 @@ class Co2Page(QWidget):
         if not m:
             return
         self._syncing = True
-        for op in ("cut", "score"):
-            s = m.get(op, m["cut"])
+        for op in ("cut", "score", ENGRAVE):
+            s = m.get(op) or (DEFAULT_ENGRAVE if op == ENGRAVE else m["cut"])
             pw, sp, ppi = self.spins[op]
             pw.setValue(s["power"]); sp.setValue(s["speed"]); ppi.setValue(int(s["ppi"]))
         self.kerf.setValue(float(m.get("kerf", 0.0)))
@@ -988,7 +1106,13 @@ class Co2Page(QWidget):
         self._syncing = False
         self.verified.setText("✔ tested settings" if m.get("verified") else
                               "⚠ untested guess: try on a scrap first")
-        self.verified.setStyleSheet("color: #52c98a" if m.get("verified") else "color: #f0a33c")
+        self.verified.setStyleSheet(f"color: {theme.VERIFIED if m.get('verified') else theme.CAUTION}")
+        self.verified.setToolTip(
+            "Tested settings are for cutting and scoring." + (
+                "" if m.get(ENGRAVE) else
+                " Engraving has no tested setting for this material yet: the default "
+                "(50 % power, 50 % speed, 400 ppi) is where the test 'F' was engraved. "
+                "Try it on a scrap first."))
 
     def free_margin(self) -> float:
         free = getattr(self, "free", None)
@@ -1002,7 +1126,7 @@ class Co2Page(QWidget):
     def on_setting_edit(self):
         if not self._syncing:
             self.verified.setText("✎ edited (not saved)")
-            self.verified.setStyleSheet("color: #98a2ac")
+            self.verified.setStyleSheet(f"color: {theme.TEXT_3}")
 
     def settings(self) -> dict[str, PenSetting]:
         return {op: PenSetting(pw.value(), sp.value(), ppi.value())
@@ -1018,7 +1142,7 @@ class Co2Page(QWidget):
                                  "are shown with a tick.", "Yes, tested")
         s = self.settings()
         preset = {"verified": tested, "kerf": self.kerf.value(), "spread": self.spread.isChecked()}
-        for op in ("cut", "score"):
+        for op in ("cut", "score", ENGRAVE):
             preset[op] = {"power": s[op].power, "speed": s[op].speed, "ppi": s[op].ppi}
         save_material(name.strip(), preset)
         self.mats = load_materials()
@@ -1030,41 +1154,118 @@ class Co2Page(QWidget):
         self.on_material(name.strip())
 
     # ---------- output ----------
-    def build(self) -> bytes | None:
+    def _signature(self) -> tuple:
+        """What the jobs are made of: changes when a part is added, moved,
+        turned or set to other lines."""
+        return tuple((id(it.part), round(it.part.x, 3), round(it.part.y, 3), it.part.rot,
+                      it.part.mode) for it in self.items)
+
+    def engrave_area(self):
+        """(x0, y0, x1, y1) of the bitmap the engraving would sweep, or None.
+        Kept until the parts change: filling a silkscreen takes a moment."""
+        sig = self._signature()
+        if self._eng_cache[0] != sig:
+            parts = [it.part for it in self.items if ENGRAVE in it.part.local()]
+            try:
+                box = engrave_box(parts) if parts else None
+            except Exception:           # noqa: BLE001 - a bad shape shows at build time
+                box = None
+            self._eng_cache = (sig, box)
+        return self._eng_cache[1]
+
+    def build_jobs(self) -> list[tuple[str, bytes]] | None:
+        """The jobs for the parts on the bed, in the order they are run:
+        ``("engraving", raster)`` first, then ``("cuts", vector)``; each only
+        when there is something for it. None (and says why) when nothing."""
         if not self.items:
             return None
+        parts = [it.part for it in self.items]
+        name = self.items[0].part.name[:30]
+        s = self.settings()
+        jobs = []
         try:
-            return make_job([it.part for it in self.items], self.settings(), self.passes.value(),
-                            name=self.items[0].part.name[:30], autofocus=self.autofocus.isChecked(),
-                            air=self.air.isChecked(), kerf=self.kerf.value(),
-                            spread=self.spread.isChecked(), free_margin=self.free_margin(),
-                            burn_holes=0.15 if self.burn.isChecked() else 0.0,
-                            bed=(BED_W, BED_H))
+            eng = engrave_job(parts, s[ENGRAVE], name=name, air=self.air.isChecked())
+            if eng is not None:
+                jobs.append(("engraving", eng))
+            if self.free_margin() > 0 or any(op in VECTOR_OPS for p in parts for op in p.local()):
+                jobs.append(("cuts", make_job(
+                    parts, s, self.passes.value(), name=name,
+                    autofocus=self.autofocus.isChecked(), air=self.air.isChecked(),
+                    kerf=self.kerf.value(), spread=self.spread.isChecked(),
+                    free_margin=self.free_margin(),
+                    burn_holes=0.15 if self.burn.isChecked() else 0.0, bed=(BED_W, BED_H))))
         except ValueError as e:
             dialogs.report_error(self, "The job could not be built", e,
                                  "Check the parts and the laser settings.")
             return None
+        if not jobs:
+            self.show_notes("Nothing to burn: the parts have only guide lines, or open lines "
+                            "set to Engrave (only closed shapes are filled).", warn=True)
+            return None
+        return jobs
+
+    def build(self) -> bytes | None:
+        """The cut/score job alone (None without one)."""
+        return dict(self.build_jobs() or []).get("cuts")
+
+    def next_jobs(self, jobs):
+        """Which of ``jobs`` Send sends now, and the step words. Engraving
+        and cuts are two jobs: the engraving goes first, the cuts once it
+        has been sent for these same parts."""
+        if len(jobs) < 2:
+            return jobs, ""
+        if self._engraved_for == self._signature():
+            return jobs[1:], "step 2 of 2"
+        return jobs[:1], "step 1 of 2"
 
     def save_job(self):
-        job = self.build()
-        if job is None:
+        jobs = self.build_jobs()
+        if not jobs:
             return
         fn, _ = QFileDialog.getSaveFileName(self, "Save job", str(Path.home() / "job.gcc"),
                                             "GCC job (*.gcc)")
-        if fn:
-            Path(fn).write_bytes(job)
-            self.show_notes(f"Saved {fn}")
+        if not fn:
+            return
+        out = Path(fn)
+        written = []
+        for what, job in jobs:
+            # both: the cuts keep the name, the engraving gets "-engrave"
+            path = out.with_name(f"{out.stem}-engrave{out.suffix or '.gcc'}") \
+                if what == "engraving" and len(jobs) > 1 else out
+            path.write_bytes(job)
+            written.append(f"{what}: {path}")
+        note = "Saved " + "; ".join(written)
+        if len(jobs) > 1:
+            note += "\nRun the engraving first, then the cuts."
+        self.show_notes(note)
 
-    def confirm_text(self) -> str:
+    def confirm_text(self, jobs=None, step="") -> str:
+        jobs = jobs if jobs is not None else (self.build_jobs() or [])
+        what = [w for w, _ in jobs]
         probs = self.problems()
         s = self.settings()
         ops = sorted({op for it in self.items for op in it.part.local()})
-        text = f"{len(self.items)} part(s) → {self.node}\n\n"
+        text = f"{len(self.items)} part(s) → {self.node}\n"
+        text += f"sending: {' and '.join(what)}" + (f" ({step})" if step else "") + "\n\n"
         text += f"material: {self.material.currentText()}\n"
-        for op in ("score", "cut"):
-            if op in ops:
-                text += f"{op}: power {s[op].power:g} %, speed {s[op].speed:g} %, {s[op].ppi} ppi\n"
-        text += f"passes: {self.passes.value()}\n"
+        if "engraving" in what:
+            e = s[ENGRAVE]
+            box = self.engrave_area()
+            text += f"engrave: power {e.power:g} %, speed {e.speed:g} %, {e.ppi} ppi"
+            if box:
+                text += f", sweeps {box[2] - box[0]:.0f} × {box[3] - box[1]:.0f} mm"
+            text += "\n"
+        if "cuts" in what:
+            for op in ("score", "cut"):
+                if op in ops:
+                    text += (f"{op}: power {s[op].power:g} %, speed {s[op].speed:g} %, "
+                             f"{s[op].ppi} ppi\n")
+            text += f"passes: {self.passes.value()}\n"
+        if step == "step 1 of 2":
+            text += ("\nThe cuts are a second job: once the engraving is done (the laser "
+                     "beeps), click Send again. Don't move the material in between.\n")
+        elif step == "step 2 of 2":
+            text += "\nThe engraving was sent first. Is it finished (the laser beeped)?\n"
         if probs:
             text += "\nWarnings:\n" + "\n".join(probs) + "\n"
         text += ("\n⚠ The laser STARTS BY ITSELF as soon as the job arrives.\n"
@@ -1074,16 +1275,25 @@ class Co2Page(QWidget):
     def send(self):
         if not self.node:
             return
-        job = self.build()
-        if job is None:
+        jobs = self.build_jobs()
+        if not jobs:
             return
-        if not dialogs.confirm(self, "Send to the CO2 laser?", self.confirm_text(),
+        now, step = self.next_jobs(jobs)
+        if not dialogs.confirm(self, "Send to the CO2 laser?", self.confirm_text(now, step),
                                "Send: it starts by itself"):
             return
+        (what, job), = now
         self.sending = True
         self.send_btn.setEnabled(False)
         self.send_btn.setText("Sending…")
-        self._in_thread(job, "Sent. The laser starts by itself.")
+        if step == "step 1 of 2":
+            self._engraved_for = self._signature()
+            msg = ("Engraving sent: the laser starts by itself. When it beeps, click "
+                   "Send again for the cuts.")
+        else:
+            self._engraved_for = None
+            msg = "Sent. The laser starts by itself."
+        self._in_thread(job, msg)
 
     def send_travel(self, job: bytes, what: str):
         if not self.node:
@@ -1106,7 +1316,8 @@ class Co2Page(QWidget):
 
     def on_sent(self, msg, ok):
         self.sending = False
-        self.send_btn.setText("Send to laser")
+        if not ok:
+            self._engraved_for = None       # nothing ran: start again from step 1
         self.last_message = msg
         self.refresh_status()
         if ok:
