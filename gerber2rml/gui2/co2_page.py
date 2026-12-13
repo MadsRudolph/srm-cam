@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
 from gerber2rml.engine.gcc_spirit import BED_MM, device, materials
 from gerber2rml import platform as plat
 from gerber2rml.gui2 import dialogs, theme
+from gerber2rml.gui2.undo import PlacementUndo, install as install_undo
 from gerber2rml.engine.gcc_spirit.job import (
     PenSetting, build_move_job, build_travel_job, point_paths)
 from gerber2rml.engine.gcc_spirit.layout import (
@@ -214,6 +215,14 @@ class PartItem(QGraphicsPathItem):
         painter.setPen(pen)
         painter.setBrush(QColor(240, 163, 60, 40) if self.isSelected() else QColor(0, 0, 0, 0))
         painter.drawRect(QRectF(0, 0, w, h))
+
+    def mousePressEvent(self, e):
+        self.page.begin_drag()
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        super().mouseReleaseEvent(e)
+        self.page.end_drag()
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemPositionChange:
@@ -412,7 +421,8 @@ class Co2Page(QWidget):
         self._engraved_for = None  # parts the engraving was sent for (step 1 of 2)
         self._eng_cache = (None, None)
         self._auto_board = None    # the board whose stencil was put on the bed by itself
-        self._auto_item = None     # ... and that stencil, replaced when another board loads
+        self._drag_before = None   # the parts as they were when a drag began
+        self.undo = PlacementUndo(self._sync_undo_buttons)
 
         self.scene = QGraphicsScene(-20, -20, BED_W + 40, BED_H + 40)
         self.draw_bed()
@@ -665,6 +675,14 @@ class Co2Page(QWidget):
         # above the bed: the tools bar (drawing tools, zoom)
         self.toolbar = QHBoxLayout()
         self.toolbar.setSpacing(4)
+        self.undo_btn = QPushButton("Undo")
+        self.undo_btn.setToolTip("Undo the last change to the parts (Ctrl+Z)")
+        self.undo_btn.clicked.connect(self.do_undo)
+        self.redo_btn = QPushButton("Redo")
+        self.redo_btn.setToolTip("Redo (Ctrl+Shift+Z or Ctrl+Y)")
+        self.redo_btn.clicked.connect(self.do_redo)
+        self.toolbar.addWidget(self.undo_btn)
+        self.toolbar.addWidget(self.redo_btn)
         self.toolbar.addStretch(1)
         self.zoom_label = QLabel("")
         self.zoom_label.setStyleSheet(f"color: {theme.TEXT_3}")
@@ -701,6 +719,9 @@ class Co2Page(QWidget):
             a.setShortcutContext(Qt.WidgetWithChildrenShortcut)
             a.triggered.connect(fn)
             self.addAction(a)
+
+        install_undo(self, self.do_undo, self.do_redo)
+        self._sync_undo_buttons()
 
         # live head marker
         hp = QPainterPath()
@@ -812,6 +833,7 @@ class Co2Page(QWidget):
         self.add_files(files)
 
     def add_files(self, files):
+        self.remember()
         errors, new, kept = [], [], []
         for fn in files:
             try:
@@ -823,7 +845,7 @@ class Co2Page(QWidget):
                 errors.append(f"{Path(fn).name}: {e}")
         for p in kept:
             self._add_item(p)
-        self.add_parts(new)
+        self.add_parts(new, remember=False)
         if kept and not new:
             self.scene.clearSelection()
             self.items[-1].setSelected(True)
@@ -831,11 +853,13 @@ class Co2Page(QWidget):
             self.show_notes("Could not import:\n" + "\n".join(errors), warn=True)
         self.check()
 
-    def add_parts(self, new: list[Part]):
+    def add_parts(self, new: list[Part], remember: bool = True):
         """New parts go just below what is already on the bed, lined up with
         its left edge, clear of the rulers (and of the cut-free border)."""
         if not new:
             return
+        if remember:
+            self.remember()
         existing = [it.part for it in self.items]
         gap, m = self.gap.value(), self.free_margin()
         x0 = self.snap_up(min((p.x for p in existing), default=RULER_X + m))
@@ -964,17 +988,21 @@ class Co2Page(QWidget):
             return
         sel = self.selected()
         if len(sel) == 1:
+            self.remember(merge="xy")
             sel[0].setPos(self.sx.value(), self.sy.value())
 
     def on_mode(self, idx):
         if self._syncing:
             return
+        self.remember()
         for it in self.selected():
             it.part.mode = MODES[idx]
             it.rebuild()
         self.check()
 
     def rotate(self):
+        if self.selected():
+            self.remember()
         for it in self.selected():
             it.part.rot = (it.part.rot + 90) % 360
             it.rebuild()
@@ -984,15 +1012,20 @@ class Co2Page(QWidget):
         self.check()
 
     def duplicate(self):
+        if self.selected():
+            self.remember()
         for it in self.selected():
             p = it.part
-            q = Part(p.name, p.raw, p.mode, p.x, p.y, p.rot)
+            q = p.copy()
+            q.tag = ""
             w, _h = q.size()
             q.x = min(p.x + w + self.gap.value() + 2 * self.free_margin(), BED_W - w)
             self._add_item(q)
         self.check()
 
     def delete(self):
+        if self.selected():
+            self.remember()
         for it in self.selected():
             self.scene.removeItem(it)
             self.items.remove(it)
@@ -1000,6 +1033,8 @@ class Co2Page(QWidget):
         self.check()
 
     def do_arrange(self):
+        if self.items:
+            self.remember()
         parts = [it.part for it in self.items]
         m = self.free_margin()
         ox, oy = self.snap_up(RULER_X + m), self.snap_up(RULER_Y + m)   # clear of the rulers
@@ -1014,6 +1049,52 @@ class Co2Page(QWidget):
             it.rebuild()
             it.setPos(it.part.x, it.part.y)
         self.check()
+
+    # ---------- undo ----------
+    def snapshot(self) -> tuple:
+        """The parts as they are: copies sharing the drawings."""
+        return tuple(it.part.copy() for it in self.items)
+
+    def remember(self, merge=None):
+        """Call just before a change to the parts: it becomes one Ctrl+Z step."""
+        self.undo.push(self.snapshot(), merge=merge)
+
+    def restore(self, snap):
+        self.undo.restoring = True
+        try:
+            for it in self.items:
+                self.scene.removeItem(it)
+            self.items = []
+            for p in snap:
+                self._add_item(p.copy())
+            self._engraved_for = None
+        finally:
+            self.undo.restoring = False
+        self.on_selection()
+        self.check()
+
+    def do_undo(self):
+        snap = self.undo.undo(self.snapshot())
+        if snap is not None:
+            self.restore(snap)
+
+    def do_redo(self):
+        snap = self.undo.redo(self.snapshot())
+        if snap is not None:
+            self.restore(snap)
+
+    def _sync_undo_buttons(self):
+        if hasattr(self, "undo_btn") and shiboken_valid(self.undo_btn):
+            self.undo_btn.setEnabled(self.undo.can_undo())
+            self.redo_btn.setEnabled(self.undo.can_redo())
+
+    def begin_drag(self):
+        self._drag_before = self.snapshot()
+
+    def end_drag(self):
+        before, self._drag_before = self._drag_before, None
+        if before is not None and before != self.snapshot():
+            self.undo.push(before)
 
     # ---------- checks ----------
     def problems(self) -> list[str]:
@@ -1096,14 +1177,12 @@ class Co2Page(QWidget):
                 return None
         except OSError:
             return None
-        old = self._auto_item
-        if old is not None and old in self.items:
+        for old in [it for it in self.items if it.part.tag == "auto-stencil"]:
             self.scene.removeItem(old)
             self.items.remove(old)
-        self._auto_item = None
         part = self.add_board_stencil()
         if part is not None:
-            self._auto_item = self.items[-1]
+            part.tag = "auto-stencil"
         return part
 
     def refresh_status(self):

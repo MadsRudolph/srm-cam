@@ -1,6 +1,7 @@
 """Parts placed on the bed: the model behind the GUI (no Qt here)."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -16,55 +17,118 @@ ENGRAVE, GUIDE = "engrave", "guide"
 VECTOR_OPS = ("score", "cut")
 
 
+def _cos_sin(deg: float) -> tuple[float, float]:
+    """cos and sin of ``deg``, exact at the quarter turns (a part turned 90
+    degrees keeps its corners on whole millimetres)."""
+    q = deg % 360
+    exact = {0: (1.0, 0.0), 90: (0.0, 1.0), 180: (-1.0, 0.0), 270: (0.0, -1.0)}
+    for k, cs in exact.items():
+        if abs(q - k) < 1e-9:
+            return cs
+    r = math.radians(q)
+    return math.cos(r), math.sin(r)
+
+
 @dataclass
 class Part:
+    """A part on the bed. ``raw`` is treated as read-only: an edit puts a new
+    dict in its place (``set_raw``), so a copy (undo, duplicate) can share it."""
     name: str
     raw: dict[str, list[Polyline]]   # colour/layer -> polylines, file coordinates (mm, y down)
     mode: str = "cut"                # "cut" | "score" | "engrave" | "colour"
                                      # (colour: blue = score, "engrave" = engrave, rest = cut)
     x: float = 0.0                   # bed position of the part's top-left corner, mm
     y: float = 0.0
-    rot: int = 0                     # 0, 90, 180, 270 (clockwise)
-    _cache: dict = field(default_factory=dict, repr=False)
+    rot: float = 0                   # degrees, clockwise on the bed (any angle)
+    sx: float = 1.0                  # scale along the drawing's x and y; negative = mirrored
+    sy: float = 1.0
+    params: dict | None = None       # a drawn shape's recipe (shapes.make): kind, w, h, r, sides
+    pens: dict | None = None         # this part's own settings: op -> {power, speed, ppi}
+    tag: str = ""                    # what put it here ("auto-stencil", "stencil", "image")
+    image: dict | None = None        # a picture to engrave (raster.image_part)
+    _cache: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def has_blue(self) -> bool:
         return any(k in SCORE_COLOURS for k in self.raw)
 
+    def copy(self) -> "Part":
+        """The same part, sharing the (read-only) drawing."""
+        return Part(self.name, self.raw, self.mode, self.x, self.y, self.rot, self.sx, self.sy,
+                    dict(self.params) if self.params else None,
+                    {k: dict(v) for k, v in self.pens.items()} if self.pens else None,
+                    self.tag, dict(self.image) if self.image else None)
+
+    def set_raw(self, raw: dict[str, list[Polyline]]) -> None:
+        self.raw = {k: v for k, v in raw.items() if v}
+        self._cache.clear()
+
+    def op_of(self, colour: str) -> str:
+        """What a colour's lines do in this part's mode."""
+        if colour in (ENGRAVE, GUIDE) and self.mode == "colour":
+            return colour
+        if colour == GUIDE:
+            return GUIDE                     # never burned, whatever the mode
+        if self.mode == "colour":
+            return "score" if colour in SCORE_COLOURS else "cut"
+        return self.mode
+
+    def _key(self):
+        return (self.mode, round(self.rot, 9), self.sx, self.sy, id(self.raw))
+
+    def transform(self):
+        """(forward, inverse): drawing coordinates -> local (scaled, turned,
+        bounding box top-left at 0, 0), and back."""
+        key = ("tf",) + self._key()
+        got = self._cache.get(key)
+        if got is not None:
+            return got
+        c, s = _cos_sin(self.rot)
+        sx, sy = self.sx, self.sy
+
+        def turn(p):
+            x, y = p[0] * sx, p[1] * sy
+            return (x * c - y * s, x * s + y * c)
+
+        pts = [turn(pt) for pls in self.raw.values() for pl in pls for pt in pl]
+        mx = min((q[0] for q in pts), default=0.0)
+        my = min((q[1] for q in pts), default=0.0)
+
+        def fwd(p):
+            x, y = p[0] * sx, p[1] * sy
+            return (x * c - y * s - mx, x * s + y * c - my)
+
+        def inv(q):
+            xr, yr = q[0] + mx, q[1] + my
+            x, y = xr * c + yr * s, -xr * s + yr * c
+            return (x / sx if sx else 0.0, y / sy if sy else 0.0)
+
+        self._cache[key] = (fwd, inv)
+        return fwd, inv
+
+    def local_by_colour(self) -> dict[str, list[Polyline]]:
+        """colour -> polylines in local coordinates, in ``raw``'s order (the
+        index of a line here is its index in ``raw``: what line editing uses)."""
+        key = ("bycol",) + self._key()
+        if key not in self._cache:
+            fwd, _ = self.transform()
+            self._cache[key] = {col: [[fwd(p) for p in pl] for pl in pls]
+                                for col, pls in self.raw.items()}
+        return self._cache[key]
+
     def local(self) -> dict[str, list[Polyline]]:
-        """op -> polylines, rotated, top-left of the bounding box at (0, 0)."""
-        key = (self.mode, self.rot)
+        """op -> polylines, scaled and turned, top-left of the bounding box at (0, 0)."""
+        key = ("local",) + self._key()
         if key in self._cache:
             return self._cache[key]
         ops: dict[str, list[Polyline]] = {}
-        for colour, pls in self.raw.items():
-            if colour in (ENGRAVE, GUIDE) and self.mode == "colour":
-                op = colour
-            elif colour == GUIDE:
-                op = GUIDE                   # never burned, whatever the mode
-            elif self.mode == "colour":
-                op = "score" if colour in SCORE_COLOURS else "cut"
-            else:
-                op = self.mode
-            ops.setdefault(op, []).extend(pls)
-        allp = [pl for pls in ops.values() for pl in pls]
-        x0, y0, x1, y1 = geometry.bbox(allp)
-        w, h = x1 - x0, y1 - y0
-
-        def tf(p):
-            x, y = p[0] - x0, p[1] - y0
-            if self.rot == 90:
-                return (h - y, x)
-            if self.rot == 180:
-                return (w - x, h - y)
-            if self.rot == 270:
-                return (y, w - x)
-            return (x, y)
-
-        out = {op: [[tf(p) for p in pl] for pl in pls] for op, pls in ops.items()}
-        self._cache.clear()
-        self._cache[key] = out
-        return out
+        for colour, pls in self.local_by_colour().items():
+            ops.setdefault(self.op_of(colour), []).extend(pls)
+        if len(self._cache) > 12:            # old turns and sizes
+            self._cache.clear()
+            self.local_by_colour()
+        self._cache[key] = ops
+        return ops
 
     def size(self) -> tuple[float, float]:
         x0, y0, x1, y1 = geometry.bbox([pl for pls in self.local().values() for pl in pls])

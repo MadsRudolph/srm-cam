@@ -464,3 +464,44 @@ def test_wheel_zoom_about_the_cursor_and_fit(app):
     p.fit_btn.click()
     assert v.fit_mode and "100 %" in p.zoom_label.text()
     p.close()
+
+
+# ------------------------------------------------------------ undo / redo
+def test_undo_redo_add_move_delete_rotate(app):
+    p = page(app)
+    assert not p.undo_btn.isEnabled()
+    p.add_parts([square()])
+    p.items[0].setSelected(True)
+    p.begin_drag()
+    p.items[0].setPos(50, 60)
+    p.end_drag()
+    p.rotate()
+    p.items[0].setSelected(True)
+    p.delete()
+    assert p.items == [] and p.undo_btn.isEnabled()
+    p.do_undo()                                   # the delete
+    assert len(p.items) == 1 and p.items[0].part.rot == 90
+    p.do_undo()                                   # the turn
+    assert p.items[0].part.rot == 0
+    p.do_undo()                                   # the drag
+    assert (p.items[0].part.x, p.items[0].part.y) != (50, 60)
+    p.do_undo()                                   # the add
+    assert p.items == []
+    p.do_redo()
+    p.do_redo()
+    assert (p.items[0].part.x, p.items[0].part.y) == (50, 60)
+    assert p.redo_btn.isEnabled()
+    p.close()
+
+
+def test_ctrl_z_on_the_page(app):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    p = page(app)
+    p.add_parts([square()])
+    p.view.setFocus()
+    QTest.keyClick(p.view, Qt.Key_Z, Qt.ControlModifier)
+    assert p.items == []
+    QTest.keyClick(p.view, Qt.Key_Y, Qt.ControlModifier)
+    assert len(p.items) == 1
+    p.close()
