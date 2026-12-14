@@ -1290,3 +1290,19 @@ def test_picture_part_is_engraved(app, monkeypatch, tmp_path):
     jobs = dict(p.build_jobs())
     assert "engraving" in jobs
     p.close()
+
+
+def test_cut_order_numbers_holes_before_outlines(app):
+    p = page(app)
+    p.add_parts([lid_part()])
+    p.order_btn.click()
+    nums = [it for it in p._order_items if hasattr(it, "text") and it.text().isdigit()]
+    assert [t.text() for t in nums] == ["1", "2", "3"]
+    first = nums[0].pos() - p.items[0].pos()
+    last = nums[-1].pos() - p.items[0].pos()
+    assert (round(first.x()), round(first.y())) == (10, 10)      # the hole first
+    assert (round(last.x()), round(last.y())) == (0, 0)          # the outline last
+    assert "3 lines in burn order" in p.notes.text()
+    p.order_btn.click()
+    assert p._order_items == []
+    p.close()

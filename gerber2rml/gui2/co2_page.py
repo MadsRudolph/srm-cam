@@ -721,6 +721,12 @@ class Co2Page(QWidget):
             w.setVisible(False)
             row2.addWidget(w)
         row2.addStretch(1)
+        self.order_btn = self._tool_button(
+            "Cut order", "Number every line in the order the laser burns it, with the moves "
+            "between them dotted: engraving first, then engrave lines, scores, cuts (holes "
+            "before outlines)", lambda: self.show_order(self.order_btn.isChecked()))
+        self.order_btn.setCheckable(True)
+        row2.addWidget(self.order_btn)
         self.zoom_label = QLabel("")
         self.zoom_label.setStyleSheet(f"color: {theme.TEXT_3}")
         row2.addWidget(self.zoom_label)
@@ -2947,6 +2953,8 @@ class Co2Page(QWidget):
     def check(self):
         if hasattr(self, "status"):
             self.refresh_status()
+        if getattr(self, "order_btn", None) is not None and self.order_btn.isChecked():
+            self.show_order(True)
 
     # ---------- the laser ----------
     def find_node(self):
@@ -2982,6 +2990,67 @@ class Co2Page(QWidget):
             self.check()
             return None
         return self.add_board_stencil(tag="auto-stencil")
+
+    ORDER_LABELS = 400        # numbers drawn at most (a big job is still dotted)
+
+    def show_order(self, on: bool):
+        """Draw (or take away) the burn order over the bed."""
+        old = getattr(self, "_order_items", [])
+        for it in old:
+            if shiboken_valid(it) and it.scene() is not None:
+                self.scene.removeItem(it)
+        self._order_items = []
+        if self.order_btn.isChecked() != on:
+            self.order_btn.setChecked(on)
+        if not on or not self.items:
+            return
+        try:
+            layers = plan_layers([it.part for it in self.items], self.settings(),
+                                 **self._job_args())
+        except ValueError as e:
+            self.show_notes(str(e), warn=True)
+            return
+        travel = QPainterPath()
+        n = 0
+        last = (0.0, 0.0)
+        box = engrave_box([it.part for it in self.items])
+        if box is not None:
+            r = QGraphicsRectItem(QRectF(box[0], box[1], box[2] - box[0], box[3] - box[1]))
+            pen = QPen(QColor(theme.FIXTURE), 0)
+            pen.setCosmetic(True)
+            pen.setStyle(Qt.DashDotLine)
+            r.setPen(pen)
+            r.setToolTip("Engraving (raster): burned first, the head sweeps this box")
+            self._order_items.append(r)
+        for lay in layers:
+            for pl in lay.polylines:
+                if not pl:
+                    continue
+                travel.moveTo(*last)
+                travel.lineTo(*pl[0])
+                last = pl[-1]
+                n += 1
+                if n <= self.ORDER_LABELS:
+                    t = QGraphicsSimpleTextItem(str(n))
+                    t.setBrush(QColor(theme.TEXT))
+                    t.setFlag(QGraphicsItem.ItemIgnoresTransformations)
+                    t.setPos(*pl[0])
+                    t.setZValue(60)
+                    t.setToolTip(f"{n}: {lay.name}")
+                    self._order_items.append(t)
+        tr = QGraphicsPathItem(travel)
+        pen = QPen(QColor(theme.TRAVEL), 0)
+        pen.setCosmetic(True)
+        pen.setStyle(Qt.DotLine)
+        tr.setPen(pen)
+        tr.setZValue(55)
+        self._order_items.append(tr)
+        for it in self._order_items:
+            it.setAcceptedMouseButtons(Qt.NoButton)
+            self.scene.addItem(it)
+        self.show_notes(f"{n} lines in burn order" + (
+            f" (numbers on the first {self.ORDER_LABELS})" if n > self.ORDER_LABELS else "")
+            + (", after the engraving" if box is not None else "") + ".")
 
     def refresh_status(self):
         self.node, self.node_note = self.find_node()
