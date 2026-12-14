@@ -40,14 +40,15 @@ from PySide6.QtWidgets import (
     QButtonGroup, QToolButton,
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGraphicsItem,
     QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView,
-    QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QMenu, QPushButton,
+    QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QListWidget, QListWidgetItem,
+    QMenu, QPushButton,
     QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from gerber2rml.engine.gcc_spirit import BED_MM, device, materials
 from gerber2rml import platform as plat
 from gerber2rml.engine.gcc_spirit import shapes
-from gerber2rml.gui2 import co2_dialogs, dialogs, theme
+from gerber2rml.gui2 import co2_dialogs, dialogs, theme, widgets
 from gerber2rml.gui2.vcanvas.tools import DrawTool, EditTool
 from gerber2rml.gui2.vcanvas.view import CanvasView
 from gerber2rml.gui2.vcanvas.fields import ExprSpin
@@ -71,6 +72,9 @@ OP_COLOUR = {"cut": QColor(theme.DANGER), "score": QColor(theme.LIVE),
 MODES = ["cut", "score", "colour", ENGRAVE]     # the Lines box, in its order
 SETTINGS = ("SRM-CAM", "co2-laser")
 HEAD_POLL_MS = 250
+PANEL_W = 380          # the right-hand panel
+LABEL_W = 64           # its field labels, one width so the fields line up
+SPIN_W = 84
 # the tools above the bed: key, button words, shortcut, tooltip
 TOOLS = [
     ("select", "Select", "V", "Pick and drag parts; drag on the empty bed to pick several"),
@@ -225,12 +229,18 @@ class PartItem(QGraphicsPathItem):
 
     def paint(self, painter, option, widget=None):
         w, h = self.part.size()
-        pen = QPen(QColor(theme.CAUTION) if self.isSelected() else QColor(0, 0, 0, 0))
+        pen = QPen(QColor(theme.CAUTION) if self.isSelected() else Qt.transparent)
         pen.setCosmetic(True)
         pen.setWidthF(1.5)
         pen.setStyle(Qt.DashLine)
         painter.setPen(pen)
-        painter.setBrush(QColor(240, 163, 60, 40) if self.isSelected() else QColor(0, 0, 0, 0))
+        if id(self.part) in self.page._bad:
+            fill = QColor(theme.DANGER)
+            fill.setAlpha(45)
+        else:
+            fill = QColor(theme.CAUTION)
+            fill.setAlpha(40 if self.isSelected() else 0)
+        painter.setBrush(fill)
         painter.drawRect(QRectF(0, 0, w, h))
 
     def mousePressEvent(self, e):
@@ -343,6 +353,8 @@ class Co2Page(QWidget):
         self._eng_cache = (None, None)
         self._est_cache = (None, 0.0)
         self._auto_board = None    # the board whose stencil was put on the bed by itself
+        self._paste_sides = {}     # folder -> sides with paste openings
+        self._bad = set()          # id() of the parts a problem is about (tinted)
         self._drag_before = None   # the parts as they were when a drag began
         self._placing = False      # True while a part is put exactly somewhere (no snap)
         self.undo = PlacementUndo(self._sync_undo_buttons)
@@ -356,384 +368,31 @@ class Co2Page(QWidget):
         self.view.move_requested.connect(lambda x, y: self.move_head(x, y))
         self.scene.selectionChanged.connect(self.on_selection)
 
-        side = QVBoxLayout()
-        side.setSpacing(8)
-        title = QLabel("GCC Spirit CO2 laser · 740 × 460 mm")
-        title.setStyleSheet("font-weight: bold")
-        side.addWidget(title)
-        b = QPushButton("Add files…")
-        b.setToolTip("DXF parts (SVG needs the svgelements package), or a saved .gcc job. "
-                     "You can also drag files onto the bed.")
-        b.clicked.connect(self.open_files)
-        self.stencil_btn = QPushButton("Board stencil")
-        self.stencil_btn.setToolTip("The loaded board's solder-paste stencil, set up for 7 mil "
-                                    "mylar: paste holes cut, board outline marked, cut free.")
-        self.stencil_btn.clicked.connect(self.add_board_stencil)
-        self.silk_btn = QPushButton("Board silk")
-        self.silk_btn.setToolTip("The loaded board's top silkscreen, engraved (filled). Its "
-                                 "outline is a dotted guide to place it by: never burned.")
-        self.silk_btn.clicked.connect(lambda _=False: self.add_board_silk())
-        text_btn = QPushButton("Text…")
-        text_btn.setToolTip("A line of text to engrave (filled).")
-        text_btn.clicked.connect(lambda _=False: self.add_text())
-        row = QHBoxLayout()
-        row.addWidget(b)
-        row.addWidget(text_btn)
-        side.addLayout(row)
-        row = QHBoxLayout()
-        row.addWidget(self.stencil_btn)
-        row.addWidget(self.silk_btn)
-        side.addLayout(row)
-        row = QHBoxLayout()
-        for text, fn in (("Arrange", self.do_arrange), ("Duplicate", self.duplicate),
-                         ("Delete", self.delete)):
-            bb = QPushButton(text)
-            bb.clicked.connect(fn)
-            row.addWidget(bb)
-        side.addLayout(row)
-        self.notes = QLabel("")
-        self.notes.setWordWrap(True)
-        self.notes.setVisible(False)
-        side.addWidget(self.notes)
-
-        # selected part
-        g = QGroupBox("Selected part")
-        f = QFormLayout(g)
-        self.sel_name = QLabel("–")
-        sum_tip = " Type a number or a sum: 40/2, +5, *2."
-        self.sx, self.sy = ExprSpin(), ExprSpin()
-        for s, mx in ((self.sx, BED_W), (self.sy, BED_H)):
-            s.setRange(0, mx)
-            s.setDecimals(1)
-            s.setSuffix(" mm")
-            s.setToolTip("Where the part's top-left corner is." + sum_tip)
-            s.valueChanged.connect(self.on_xy_edit)
-        self.sw, self.sh = ExprSpin(), ExprSpin()
-        for s, mx in ((self.sw, BED_W), (self.sh, BED_H)):
-            s.setRange(0.1, mx)
-            s.setDecimals(2)
-            s.setSuffix(" mm")
-            s.setToolTip("The part's size on the bed. The handles round it do the same." + sum_tip)
-        self.sw.valueChanged.connect(lambda _v: self.on_size_edit("w"))
-        self.sh.valueChanged.connect(lambda _v: self.on_size_edit("h"))
-        self.lock = QCheckBox("Keep proportions")
-        self.lock.setChecked(True)
-        self.lock.setToolTip("Width and height change together (Shift on a handle does the same)")
-        self.sang = ExprSpin()
-        self.sang.setRange(-360, 360)
-        self.sang.setDecimals(1)
-        self.sang.setSuffix(" °")
-        self.sang.setWrapping(True)
-        self.sang.setToolTip("Turn, clockwise, about the part's centre. Or drag the round knob "
-                             "outside its corner (Shift: 15° steps)." + sum_tip)
-        self.sang.valueChanged.connect(self.on_angle_edit)
-        self.rot_btn = QPushButton("Rotate 90°")
-        self.rot_btn.setToolTip("Turn the selected parts a quarter turn (Ctrl+R)")
-        self.rot_btn.clicked.connect(self.rotate)
-        self.mirror_h_btn = QPushButton("Mirror ↔")
-        self.mirror_h_btn.setToolTip("Flip left-right (Shift+H)")
-        self.mirror_h_btn.clicked.connect(lambda: self.mirror("h"))
-        self.mirror_v_btn = QPushButton("Mirror ↕")
-        self.mirror_v_btn.setToolTip("Flip top-bottom (Shift+V)")
-        self.mirror_v_btn.clicked.connect(lambda: self.mirror("v"))
-        self.mode = QComboBox()
-        self.mode.addItems(["Cut everything", "Score everything", "By colour (blue = score)",
-                            "Engrave (fill)"])
-        self.mode.currentIndexChanged.connect(self.on_mode)
-        self.sel_size = QLabel("")
-        f.addRow("Part", self.sel_name)
-        f.addRow(self.sel_size)
-        xy = QHBoxLayout()
-        xy.addWidget(QLabel("X"))
-        xy.addWidget(self.sx, 1)
-        xy.addWidget(QLabel("Y"))
-        xy.addWidget(self.sy, 1)
-        f.addRow("Place", xy)
-        wh = QHBoxLayout()
-        wh.addWidget(QLabel("W"))
-        wh.addWidget(self.sw, 1)
-        wh.addWidget(QLabel("H"))
-        wh.addWidget(self.sh, 1)
-        f.addRow("Size", wh)
-        f.addRow("", self.lock)
-        f.addRow("Angle", self.sang)
-        row = QHBoxLayout()
-        for b in (self.rot_btn, self.mirror_h_btn, self.mirror_v_btn):
-            row.addWidget(b)
-        f.addRow(row)
-        self.shape_btn = QPushButton("Edit shape…")
-        self.shape_btn.setToolTip("Change a drawn shape's size, corner radius or sides")
-        self.shape_btn.clicked.connect(self.edit_shape)
-        self.lines_btn = QPushButton("Edit lines")
-        self.lines_btn.setToolTip("Pick lines or corners of this part to delete or move (E, or "
-                                  "double-click the part)")
-        self.lines_btn.clicked.connect(lambda: self.pick_tool("edit"))
-        row = QHBoxLayout()
-        row.addWidget(self.shape_btn)
-        row.addWidget(self.lines_btn)
-        f.addRow(row)
-        f.addRow("Lines", self.mode)
-        side.addWidget(g)
-
-        # sheet + snap
-        g = QGroupBox("Sheet")
-        f = QFormLayout(g)
-        self.sheet_w, self.sheet_h = QDoubleSpinBox(), QDoubleSpinBox()
-        for s, v, mx in ((self.sheet_w, 600, BED_W), (self.sheet_h, 400, BED_H)):
-            s.setRange(10, mx)
-            s.setValue(v)
-            s.setDecimals(0)
-            s.setSuffix(" mm")
-            s.valueChanged.connect(self.update_sheet)
-        self.gap = QDoubleSpinBox()
-        self.gap.setRange(0, 50)
-        self.gap.setValue(3)
-        self.gap.setSuffix(" mm")
-        self.snap = QComboBox()
-        self.snap.addItems(["off", "0.5 mm", "1 mm", "5 mm", "10 mm"])
-        self.snap.setCurrentIndex(2)
-        f.addRow("Width", self.sheet_w)
-        f.addRow("Height", self.sheet_h)
-        f.addRow("Gap when arranging", self.gap)
-        f.addRow("Snap", self.snap)
-        side.addWidget(g)
-
-        # laser settings
-        g = QGroupBox("Laser settings")
-        f = QFormLayout(g)
-        self.material = QComboBox()
-        self.material.currentTextChanged.connect(self.on_material)
-        self.verified = QLabel("")
-        f.addRow("Material", self.material)
-        f.addRow(self.verified)
-        self.spins = {}
-        pens = QGridLayout()
-        pens.setHorizontalSpacing(4)
-        for c, text in enumerate(("", "Power %", "Speed %", "PPI")):
-            pens.addWidget(QLabel(text), 0, c)
-        for row, op in enumerate(("cut", "score", ENGRAVE), 1):
-            pw, sp, ppi = QDoubleSpinBox(), QDoubleSpinBox(), QSpinBox()
-            pw.setRange(0, 100); pw.setDecimals(1)
-            sp.setRange(0.1, 100); sp.setDecimals(1)
-            ppi.setRange(1, 1000)
-            lab = QLabel(op.capitalize())
-            lab.setStyleSheet(f"color: {OP_COLOUR[op].name()}; font-weight: bold")
-            pens.addWidget(lab, row, 0)
-            for c, w in enumerate((pw, sp, ppi), 1):
-                w.setMinimumWidth(70)
-                pens.addWidget(w, row, c)
-                w.valueChanged.connect(self.on_setting_edit)
-            self.spins[op] = (pw, sp, ppi)
-        f.addRow(pens)
-        self.passes = QSpinBox()
-        self.passes.setRange(1, 10)
-        f.addRow("Passes", self.passes)
-        self.kerf = QDoubleSpinBox()
-        self.kerf.setRange(0, 1)
-        self.kerf.setDecimals(2)
-        self.kerf.setSingleStep(0.01)
-        self.kerf.setSuffix(" mm")
-        self.kerf.setToolTip("Width of material the beam burns away. Outlines are cut half of this "
-                             "further out and holes half of this further in, so parts come out at "
-                             "the size you drew. 0 = cut exactly on the line.")
-        self.kerf.valueChanged.connect(self.on_setting_edit)
-        f.addRow("Kerf", self.kerf)
-        fr_row = QHBoxLayout()
-        self.free = QCheckBox("Cut free, border")
-        self.free.setToolTip("Cuts a rectangle around each part, last, so it drops out of the sheet "
-                             "(e.g. a stencil). The border is the distance from the part's edge.")
-        self.free_mm = QDoubleSpinBox()
-        self.free_mm.setRange(0.5, 50)
-        self.free_mm.setValue(5)
-        self.free_mm.setSuffix(" mm")
-        fr_row.addWidget(self.free)
-        fr_row.addWidget(self.free_mm)
-        self.free.toggled.connect(self.on_free_changed)
-        self.free_mm.valueChanged.connect(self.on_free_changed)
-        f.addRow(fr_row)
-        self.burn = QCheckBox("Burn out holes")
-        self.burn.setToolTip("Fills each hole with lines 0.15 mm apart instead of cutting round it. "
-                             "Tested on 7 mil mylar: holes come out open. Masking tape on the back "
-                             "still gives the cleanest stencil.")
-        f.addRow(self.burn)
-        self.spread = QCheckBox("Spread heat (thin film)")
-        self.spread.setToolTip("For thin film like mylar stencils: each hole is followed by one far "
-                               "away, so the thin bridges between holes don't melt.")
-        f.addRow(self.spread)
-        self.air = QCheckBox("Air assist (SmartAIR)")
-        self.air.setChecked(True)
-        self.air.setToolTip("Blows air at the cut: cleaner, faster cuts in acrylic and wood.")
-        f.addRow(self.air)
-        self.autofocus = QCheckBox("Auto focus first (needs the pin)")
-        f.addRow(self.autofocus)
-        sb = QPushButton("Save as material…")
-        sb.clicked.connect(self.save_material)
-        f.addRow(sb)
-        side.addWidget(g)
-
-        # move the head (laser off)
-        g = QGroupBox("Move head (laser off)")
-        grid = QGridLayout(g)
-        self.jog_step = QComboBox()
-        self.jog_step.addItems(["0.5", "1", "5", "10", "50", "100"])
-        self.jog_step.setCurrentText("10")
-        self.jog_buttons = []
-        for text, r, c, dx, dy in (("↑", 0, 1, 0, -1), ("←", 1, 0, -1, 0),
-                                   ("→", 1, 2, 1, 0), ("↓", 2, 1, 0, 1)):
-            b = QPushButton(text)
-            b.setFixedSize(44, 34)
-            b.setToolTip("Move the head by the step (↑ = towards the back)")
-            b.clicked.connect(lambda _=False, dx=dx, dy=dy: self.jog(dx, dy))
-            grid.addWidget(b, r, c)
-            self.jog_buttons.append(b)
-        home = QPushButton("0,0")
-        home.setFixedSize(44, 34)
-        home.setToolTip("Move the head to the 0 point (back left)")
-        home.clicked.connect(lambda: self.move_head(0, 0))
-        grid.addWidget(home, 1, 1)
-        self.jog_buttons.append(home)
-        grid.addWidget(QLabel("step mm"), 0, 3)
-        grid.addWidget(self.jog_step, 1, 3)
-        self.head_text = QLabel("head: –")
-        g.setToolTip("Arrow keys move the head (Shift = 10x); presses in a row are sent as "
-                     "one move. Double-click the bed, or right-click → Move head here, to send "
-                     "it to that spot.")
-        grid.addWidget(self.head_text, 2, 3)
-        side.addWidget(g)
-
-        side.addStretch(1)
-        panel = QWidget()
-        panel.setLayout(side)
-        scroll = QScrollArea()
-        scroll.setWidget(panel)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-
-        # the always-visible foot: status, Send, Frame, Save
-        foot = QVBoxLayout()
-        self.status = QLabel("")
-        self.status.setWordWrap(True)
-        self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        foot.addWidget(self.status)
-        self.send_btn = QPushButton("Send to laser")
-        self.send_btn.setMinimumHeight(40)
-        self.send_btn.setStyleSheet("font-weight: bold")
-        self.send_btn.clicked.connect(self.send)
-        foot.addWidget(self.send_btn)
-        row = QHBoxLayout()
-        fr = QPushButton("Frame (laser off)")
-        fr.setToolTip("Sends a job that only moves the head around each part's outline, "
-                      "with 0 % power. Turn on the red pointer to see it on the material.")
-        fr.clicked.connect(self.frame)
-        self.travel_buttons = [fr]
-        sv = QPushButton("Save .gcc file…")
-        sv.setToolTip("The job as a file: works with or without the laser connected.")
-        sv.clicked.connect(self.save_job)
-        self.save_btn = sv
-        info = QPushButton("Laser info")
-        info.setToolTip("Ask the laser for its settings line (firmware, interface, offsets).")
-        info.clicked.connect(self.ask_info)
-        self.info_btn = info
-        for w in (fr, sv, info):
-            row.addWidget(w)
-        foot.addLayout(row)
-        self.info = QLabel("")
-        self.info.setWordWrap(True)
-        self.info.setVisible(False)
-        self.info.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        foot.addWidget(self.info)
-
+        self._build_toolbar()
+        self._build_panel()
+        self._build_foot()
         right = QWidget()
+        right.setObjectName("panel")
         rv = QVBoxLayout(right)
-        rv.setContentsMargins(0, 0, 0, 0)
-        rv.addWidget(scroll, 1)
-        rv.addLayout(foot)
-        right.setFixedWidth(400)
-        # above the bed: the tools bar (drawing tools, zoom)
-        self.toolbar = QHBoxLayout()
-        self.toolbar.setSpacing(4)
-        self.undo_btn = QPushButton("Undo")
-        self.undo_btn.setToolTip("Undo the last change to the parts (Ctrl+Z)")
-        self.undo_btn.clicked.connect(self.do_undo)
-        self.redo_btn = QPushButton("Redo")
-        self.redo_btn.setToolTip("Redo (Ctrl+Shift+Z or Ctrl+Y)")
-        self.redo_btn.clicked.connect(self.do_redo)
-        self.tool_buttons = {}
-        self.tool_group = QButtonGroup(self)
-        self.tool_group.setExclusive(True)
-        for key, text, sc, tip in TOOLS:
-            b = QToolButton()
-            b.setText(text)
-            b.setCheckable(True)
-            b.setToolTip(f"{tip}  ({sc})")
-            b.clicked.connect(lambda _=False, k=key: self.pick_tool(k))
-            self.tool_group.addButton(b)
-            self.tool_buttons[key] = b
-            self.toolbar.addWidget(b)
-            a = QAction(self)
-            a.setShortcut(QKeySequence(sc))
-            a.setShortcutContext(Qt.WidgetWithChildrenShortcut)
-            a.triggered.connect(lambda _=False, k=key: self.pick_tool(k))
-            self.addAction(a)
-        self.tool_buttons["select"].setChecked(True)
-        self.radius_spin = QDoubleSpinBox()
-        self.radius_spin.setRange(0, 200)
-        self.radius_spin.setValue(3)
-        self.radius_spin.setPrefix("r ")
-        self.radius_spin.setSuffix(" mm")
-        self.radius_spin.setToolTip("Corner radius of the next rounded rectangle")
-        self.sides_spin = QSpinBox()
-        self.sides_spin.setRange(3, 64)
-        self.sides_spin.setValue(6)
-        self.sides_spin.setSuffix(" sides")
-        self.sides_spin.setToolTip("Corners of the next polygon")
-        for w in (self.radius_spin, self.sides_spin):
-            w.setVisible(False)
-            self.toolbar.addWidget(w)
-        self.toolbar.addSpacing(12)
-        self.toolbar.addWidget(self.undo_btn)
-        self.toolbar.addWidget(self.redo_btn)
-        self.toolbar.addStretch(1)
-        self.zoom_label = QLabel("")
-        self.zoom_label.setStyleSheet(f"color: {theme.TEXT_3}")
-        self.toolbar.addWidget(self.zoom_label)
-        self.fit_btn = QPushButton("Fit")
-        self.fit_btn.setToolTip("Show the whole bed (F). Wheel zooms about the mouse; drag "
-                                "with the middle button, or hold Space and drag, to pan.")
-        self.fit_btn.clicked.connect(self.view.fit)
-        self.toolbar.addWidget(self.fit_btn)
+        rv.setContentsMargins(theme.GAP_M, theme.GAP_S, theme.GAP_M, theme.GAP_S)
+        rv.setSpacing(theme.GAP_S)
+        rv.addWidget(self.panel_scroll, 1)
+        rv.addWidget(self.foot)
+        right.setFixedWidth(PANEL_W)
+        left = QVBoxLayout()
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(theme.GAP_XS)
+        left.addWidget(self.toolbar_w)
+        left.addWidget(self.view, 1)
+        h = QHBoxLayout(self)
+        h.setContentsMargins(theme.GAP_S, theme.GAP_S, theme.GAP_S, theme.GAP_S)
+        h.setSpacing(theme.GAP_S)
+        h.addLayout(left, 1)
+        h.addWidget(right)
         self.view.part_double_clicked.connect(self.edit_lines)
         self.view.zoom_changed.connect(
             lambda z: self.zoom_label.setText(f"{z / self.view.fit_zoom() * 100:.0f} %"))
-        left = QVBoxLayout()
-        left.setContentsMargins(0, 0, 0, 0)
-        left.addLayout(self.toolbar)
-        left.addWidget(self.view, 1)
-        h = QHBoxLayout(self)
-        h.setContentsMargins(6, 6, 6, 6)
-        h.addLayout(left, 1)
-        h.addWidget(right)
-
-        # Arrow keys jog the head (Shift = 10x the step), collected into one
-        # move; on this page only (WidgetWithChildren), never the mill's.
-        for key, dx, dy in (("Left", -1, 0), ("Right", 1, 0), ("Up", 0, -1), ("Down", 0, 1)):
-            for mod, k in (("", 1), ("Shift+", 10)):
-                a = QAction(self)
-                a.setShortcut(QKeySequence(mod + key))
-                a.setShortcutContext(Qt.WidgetWithChildrenShortcut)
-                a.triggered.connect(lambda _=False, dx=dx * k, dy=dy * k: self.jog(dx, dy))
-                self.addAction(a)
-        for key, fn in ((QKeySequence.Delete, self.delete), (QKeySequence("Ctrl+R"), self.rotate),
-                        (QKeySequence("F"), self.view.fit),
-                        (QKeySequence("Shift+H"), lambda: self.mirror("h")),
-                        (QKeySequence("Shift+V"), lambda: self.mirror("v")),
-                        (QKeySequence("T"), lambda: self.add_text())):
-            a = QAction(self)
-            a.setShortcut(key)
-            a.setShortcutContext(Qt.WidgetWithChildrenShortcut)
-            a.triggered.connect(fn)
-            self.addAction(a)
+        self._build_shortcuts()
 
         install_undo(self, self.do_undo, self.do_redo)
         self._sync_undo_buttons()
@@ -779,6 +438,542 @@ class Co2Page(QWidget):
         self.update_sheet()
         self.on_selection()
 
+    # ---------- building the page ----------
+    def _tool_button(self, text, tip, fn=None, menu=None):
+        b = QToolButton()
+        b.setText(text)
+        b.setToolTip(tip)
+        b.setAutoRaise(True)
+        b.setCursor(Qt.PointingHandCursor)
+        if fn is not None:
+            b.clicked.connect(lambda _=False: fn())
+        if menu is not None:
+            b.setMenu(menu)
+            b.setPopupMode(QToolButton.MenuButtonPopup if fn else QToolButton.InstantPopup)
+        return b
+
+    def _build_toolbar(self):
+        """Two slim rows over the bed: adding and changing parts, then the
+        drawing tools and the view."""
+        self.toolbar_w = QWidget()
+        v = QVBoxLayout(self.toolbar_w)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(2)
+        row1 = QHBoxLayout()
+        row1.setSpacing(2)
+        self.add_row = row1
+        self.files_btn = self._tool_button(
+            "Add files…", "DXF or SVG drawings, or a saved .gcc job (Ctrl+O). You can also "
+            "drag files onto the bed.", self.open_files)
+        self.text_btn = self._tool_button("Text…", "A line of text to engrave (T)",
+                                          lambda: self.add_text())
+        self.stencil_menu = QMenu(self)
+        self.stencil_btn = self._tool_button(
+            "Board stencil", "The loaded board's solder-paste stencil, set up for 7 mil mylar: "
+            "paste holes cut, board outline marked, cut free. The arrow picks the side when "
+            "the board has paste on both.", lambda: self.add_board_stencil(),
+            self.stencil_menu)
+        for text, side in (("Top side", "top"), ("Bottom side (mirrored)", "bottom"),
+                           ("Both sides", "both")):
+            act = self.stencil_menu.addAction(text)
+            act.triggered.connect(lambda _=False, sd=side: self.add_board_stencil(sd))
+        self.stencil_menu.aboutToShow.connect(self._sync_stencil_menu)
+        self.silk_btn = self._tool_button(
+            "Board silk", "The loaded board's top silkscreen, engraved (filled). Its outline is "
+            "a dotted guide to place it by: never burned.", lambda: self.add_board_silk())
+        for w in (self.files_btn, self.text_btn, self.stencil_btn, self.silk_btn):
+            row1.addWidget(w)
+        self.add_extras = QHBoxLayout()          # later additions (picture, test grid)
+        self.add_extras.setSpacing(2)
+        row1.addLayout(self.add_extras)
+        row1.addSpacing(theme.GAP_M)
+        self.edit_row = QHBoxLayout()
+        self.edit_row.setSpacing(2)
+        for text, tip, fn in (("Arrange", "Pack all parts onto the sheet", self.do_arrange),
+                              ("Duplicate", "A copy beside each selected part (Ctrl+D)",
+                               self.duplicate),
+                              ("Delete", "Remove the selected parts (Delete)", self.delete)):
+            self.edit_row.addWidget(self._tool_button(text, tip, fn))
+        row1.addLayout(self.edit_row)
+        row1.addSpacing(theme.GAP_M)
+        self.undo_btn = self._tool_button("Undo", "Undo the last change to the parts (Ctrl+Z)",
+                                          self.do_undo)
+        self.redo_btn = self._tool_button("Redo", "Redo (Ctrl+Shift+Z or Ctrl+Y)", self.do_redo)
+        row1.addWidget(self.undo_btn)
+        row1.addWidget(self.redo_btn)
+        row1.addStretch(1)
+        v.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(2)
+        self.toolbar = row2
+        self.tool_buttons = {}
+        self.tool_group = QButtonGroup(self)
+        self.tool_group.setExclusive(True)
+        for key, text, sc, tip in TOOLS:
+            b = self._tool_button(text, f"{tip}  ({sc})")
+            b.setCheckable(True)
+            b.clicked.connect(lambda _=False, k=key: self.pick_tool(k))
+            self.tool_group.addButton(b)
+            self.tool_buttons[key] = b
+            row2.addWidget(b)
+            a = QAction(self)
+            a.setShortcut(QKeySequence(sc))
+            a.setShortcutContext(Qt.WidgetWithChildrenShortcut)
+            a.triggered.connect(lambda _=False, k=key: self.pick_tool(k))
+            self.addAction(a)
+        self.tool_buttons["select"].setChecked(True)
+        self.radius_spin = ExprSpin()
+        self.radius_spin.setRange(0, 200)
+        self.radius_spin.setValue(3)
+        self.radius_spin.setPrefix("corner ")
+        self.radius_spin.setSuffix(" mm")
+        self.radius_spin.setToolTip("Corner radius of the next rounded rectangle")
+        self.sides_spin = QSpinBox()
+        self.sides_spin.setRange(3, 64)
+        self.sides_spin.setValue(6)
+        self.sides_spin.setSuffix(" sides")
+        self.sides_spin.setToolTip("Corners of the next polygon")
+        for w in (self.radius_spin, self.sides_spin):
+            w.setVisible(False)
+            row2.addWidget(w)
+        row2.addStretch(1)
+        self.zoom_label = QLabel("")
+        self.zoom_label.setStyleSheet(f"color: {theme.TEXT_3}")
+        row2.addWidget(self.zoom_label)
+        self.fit_btn = self._tool_button(
+            "Fit", "Show the whole bed (F). Wheel zooms about the mouse; drag with the middle "
+            "button, or hold Space and drag, to pan.", lambda: self.view.fit())
+        row2.addWidget(self.fit_btn)
+        v.addLayout(row2)
+
+    def _spin(self, lo, hi, value=0.0, suffix=" mm", decimals=1, tip=""):
+        s = ExprSpin()
+        s.setRange(lo, hi)
+        s.setDecimals(decimals)
+        s.setSuffix(suffix)
+        s.setValue(value)
+        s.setMinimumWidth(SPIN_W)
+        if tip:
+            s.setToolTip(tip)
+        return s
+
+    def _form(self):
+        f = QFormLayout()
+        f.setContentsMargins(0, 0, 0, 0)
+        f.setHorizontalSpacing(theme.GAP_M)
+        f.setVerticalSpacing(theme.GAP_S)
+        f.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        f.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        return f
+
+    def _label(self, text):
+        lab = QLabel(text)
+        lab.setFixedWidth(LABEL_W)
+        lab.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        lab.setStyleSheet(f"color: {theme.TEXT_2}")
+        return lab
+
+    def _pair(self, a_text, a, b_text, b):
+        row = QHBoxLayout()
+        row.setSpacing(theme.GAP_XS)
+        for t, w in ((a_text, a), (b_text, b)):
+            lab = QLabel(t)
+            lab.setStyleSheet(f"color: {theme.TEXT_3}")
+            row.addWidget(lab)
+            row.addWidget(w, 1)
+        return row
+
+    def _build_panel(self):
+        """The right-hand panel: what applies to the selection, then the material."""
+        sum_tip = " Type a number or a sum: 40/2, +5, *2."
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(theme.GAP_L)
+
+        # --- one part selected
+        self.part_sec = widgets.Section("Part")
+        self.sel_name = QLabel("–")
+        self.sel_name.setFont(theme.font("head"))
+        self.sel_name.setWordWrap(True)
+        self.sel_size = QLabel("")
+        self.sel_size.setWordWrap(True)
+        self.sel_size.setStyleSheet(f"color: {theme.TEXT_3}")
+        self.part_sec.add(self.sel_name)
+        self.part_sec.add(self.sel_size)
+        self.sx = self._spin(0, BED_W, tip="From the left edge of the bed." + sum_tip)
+        self.sy = self._spin(0, BED_H, tip="From the back of the bed." + sum_tip)
+        for w in (self.sx, self.sy):
+            w.valueChanged.connect(self.on_xy_edit)
+        self.sw = self._spin(0.1, BED_W, 1, decimals=2,
+                             tip="Size on the bed. The handles round the part do the same."
+                             + sum_tip)
+        self.sh = self._spin(0.1, BED_H, 1, decimals=2, tip=self.sw.toolTip())
+        self.sw.valueChanged.connect(lambda _v: self.on_size_edit("w"))
+        self.sh.valueChanged.connect(lambda _v: self.on_size_edit("h"))
+        self.lock = QCheckBox("Keep proportions")
+        self.lock.setChecked(True)
+        self.lock.setToolTip("Width and height change together (Shift on a handle does the same)")
+        self.sang = self._spin(-360, 360, 0, " °", 1,
+                               "Turn, clockwise, about the part's centre. Or drag the round "
+                               "knob outside its corner (Shift: 15° steps)." + sum_tip)
+        self.sang.setWrapping(True)
+        self.sang.valueChanged.connect(self.on_angle_edit)
+        self.mode = QComboBox()
+        self.mode.addItems(["Cut everything", "Score everything", "By colour (blue = score)",
+                            "Engrave (fill)"])
+        self.mode.setToolTip("What the laser does with this part's lines. Open lines can be cut "
+                             "or scored, not engraved (filled).")
+        self.mode.currentIndexChanged.connect(self.on_mode)
+        f = self._form()
+        f.addRow(self._label("Position"), self._pair("X", self.sx, "Y", self.sy))
+        f.addRow(self._label("Size"), self._pair("W", self.sw, "H", self.sh))
+        f.addRow(self._label(""), self.lock)
+        f.addRow(self._label("Angle"), self.sang)
+        self.sr = self._spin(0, 230, 3, decimals=2, tip="Corner radius: it stays this size when "
+                             "the rectangle is stretched." + sum_tip)
+        self.sr.valueChanged.connect(lambda v: self.on_shape_field("r", v))
+        self.sn = QSpinBox()
+        self.sn.setRange(3, 64)
+        self.sn.setToolTip("Number of corners")
+        self.sn.valueChanged.connect(lambda v: self.on_shape_field("sides", v))
+        self.r_row = QWidget()
+        rl = QHBoxLayout(self.r_row)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.addWidget(self._label("Corners"))
+        rl.addWidget(self.sr, 1)
+        self.n_row = QWidget()
+        nl = QHBoxLayout(self.n_row)
+        nl.setContentsMargins(0, 0, 0, 0)
+        nl.addWidget(self._label("Sides"))
+        nl.addWidget(self.sn, 1)
+        f.addRow(self.r_row)
+        f.addRow(self.n_row)
+        f.addRow(self._label("Lines"), self.mode)
+        self.part_sec.add_layout(f)
+        self.rot_btn = self._tool_button("Rotate 90°", "A quarter turn (Ctrl+R)", self.rotate)
+        self.mirror_h_btn = self._tool_button("Mirror ↔", "Flip left-right (Shift+H)",
+                                              lambda: self.mirror("h"))
+        self.mirror_v_btn = self._tool_button("Mirror ↕", "Flip top-bottom (Shift+V)",
+                                              lambda: self.mirror("v"))
+        self.shape_btn = self._tool_button("Edit shape…", "Change a drawn shape's size, corner "
+                                           "radius or sides", self.edit_shape)
+        self.lines_btn = self._tool_button("Edit lines", "Pick lines or corners of this part to "
+                                           "delete or move (E, or double-click the part)",
+                                           lambda: self.pick_tool("edit"))
+        row = QHBoxLayout()
+        row.setSpacing(2)
+        for b in (self.rot_btn, self.mirror_h_btn, self.mirror_v_btn, self.shape_btn,
+                  self.lines_btn):
+            row.addWidget(b)
+        row.addStretch(1)
+        self.part_sec.add_layout(row)
+        # a stencil: its side, and smaller openings
+        self.stencil_box = QWidget()
+        sv = self._form()
+        self.stencil_box.setLayout(sv)
+        self.side_label = QLabel("")
+        self.side_switch = self._tool_button("Switch side", "Make this the stencil for the "
+                                             "board's other side", self.switch_stencil_side)
+        self.side_add = self._tool_button("Add other side", "Put the other side's stencil on "
+                                          "the bed too", self.add_other_side)
+        srow = QHBoxLayout()
+        srow.setSpacing(2)
+        srow.addWidget(self.side_label)
+        srow.addStretch(1)
+        srow.addWidget(self.side_switch)
+        srow.addWidget(self.side_add)
+        sv.addRow(self._label("Side"), srow)
+        self.shrink_kind = QComboBox()
+        self.shrink_kind.addItems(["Full size", "Smaller by %", "Smaller by mm a side"])
+        self.shrink_kind.setToolTip("Make the paste openings smaller than the pads: less paste, "
+                                    "fewer solder bridges on fine-pitch parts")
+        self.shrink_val = self._spin(0, 50, 10, "", 2)
+        sh_row = QHBoxLayout()
+        sh_row.setSpacing(theme.GAP_XS)
+        sh_row.addWidget(self.shrink_kind, 1)
+        sh_row.addWidget(self.shrink_val)
+        sv.addRow(self._label("Openings"), sh_row)
+        self.stencil_unlock = QCheckBox("Let me resize it")
+        self.stencil_unlock.setToolTip("A stencil is the board's size so its holes land on "
+                                       "the pads. Resized, they no longer will.")
+        self.stencil_unlock.toggled.connect(self.on_unlock)
+        sv.addRow(self._label(""), self.stencil_unlock)
+        self.shrink_kind.currentIndexChanged.connect(self.on_shrink_edit)
+        self.shrink_val.valueChanged.connect(self.on_shrink_edit)
+        self.part_sec.add(self.stencil_box)
+        col.addWidget(self.part_sec)
+
+        # --- several parts selected
+        self.multi_sec = widgets.Section("Selection")
+        self.multi_label = QLabel("")
+        self.multi_sec.add(self.multi_label)
+        self.multi_tools = QHBoxLayout()
+        self.multi_tools.setSpacing(2)
+        for text, tip, fn in (("Rotate 90°", "A quarter turn each (Ctrl+R)", self.rotate),
+                              ("Mirror ↔", "Flip left-right (Shift+H)", lambda: self.mirror("h")),
+                              ("Mirror ↕", "Flip top-bottom (Shift+V)", lambda: self.mirror("v")),
+                              ("Duplicate", "Copies beside them (Ctrl+D)", self.duplicate),
+                              ("Delete", "Remove them (Delete)", self.delete)):
+            self.multi_tools.addWidget(self._tool_button(text, tip, fn))
+        self.multi_tools.addStretch(1)
+        self.multi_sec.add_layout(self.multi_tools)
+        col.addWidget(self.multi_sec)
+
+        # --- nothing selected: the sheet
+        self.sheet_sec = widgets.Section("Sheet")
+        self.sheet_w = self._spin(10, BED_W, 600, decimals=0, tip="The material's width")
+        self.sheet_h = self._spin(10, BED_H, 400, decimals=0, tip="The material's depth")
+        for w in (self.sheet_w, self.sheet_h):
+            w.valueChanged.connect(self.update_sheet)
+        self.gap = self._spin(0, 50, 3, tip="Space between parts when arranging")
+        self.snap = QComboBox()
+        self.snap.addItems(["off", "0.5 mm", "1 mm", "5 mm", "10 mm"])
+        self.snap.setCurrentIndex(2)
+        self.snap.setToolTip("Parts dragged by hand land on this grid (hold Ctrl to place "
+                             "freely)")
+        f = self._form()
+        f.addRow(self._label("Size"), self._pair("W", self.sheet_w, "H", self.sheet_h))
+        f.addRow(self._label("Gap"), self.gap)
+        f.addRow(self._label("Snap"), self.snap)
+        self.sheet_sec.add_layout(f)
+        col.addWidget(self.sheet_sec)
+
+        # --- the material, always
+        self.mat_sec = widgets.Section("Material")
+        self.material = QComboBox()
+        self.material.currentTextChanged.connect(self.on_material)
+        self.material.setToolTip("Presets for this laser. Tested ones have cut well on it.")
+        self.verified = QLabel("")
+        mrow = QHBoxLayout()
+        mrow.setSpacing(theme.GAP_S)
+        mrow.addWidget(self.material, 1)
+        mrow.addWidget(self.verified)
+        self.mat_sec.add_layout(mrow)
+        self.settings_fold = widgets.Disclosure("Settings: power, speed")
+        self.spins = {}
+        pens = QGridLayout()
+        pens.setHorizontalSpacing(theme.GAP_XS)
+        pens.setVerticalSpacing(theme.GAP_XS)
+        for c, text in enumerate(("", "Power %", "Speed %", "PPI")):
+            lab = QLabel(text)
+            lab.setStyleSheet(f"color: {theme.TEXT_3}")
+            pens.addWidget(lab, 0, c)
+        self.pen_rows = {}
+        for r, op in enumerate(("cut", "score", ENGRAVE), 1):
+            pw, sp, ppi = ExprSpin(), ExprSpin(), QSpinBox()
+            pw.setRange(0, 100); pw.setDecimals(1)
+            sp.setRange(0.1, 100); sp.setDecimals(1)
+            ppi.setRange(1, 1000)
+            lab = QLabel(op.capitalize())
+            lab.setStyleSheet(f"color: {OP_COLOUR[op].name()}; font-weight: bold")
+            pens.addWidget(lab, r, 0)
+            for c, w in enumerate((pw, sp, ppi), 1):
+                w.setMinimumWidth(64)
+                pens.addWidget(w, r, c)
+                w.valueChanged.connect(self.on_setting_edit)
+            self.spins[op] = (pw, sp, ppi)
+            self.pen_rows[op] = (lab, pw, sp, ppi)
+        self.settings_fold.body.addLayout(pens)
+        self.passes = QSpinBox()
+        self.passes.setRange(1, 10)
+        self.passes.setToolTip("Each cut and score line is run this many times")
+        f = self._form()
+        f.addRow(self._label("Passes"), self.passes)
+        self.settings_fold.body.addLayout(f)
+        self.mat_sec.add(self.settings_fold)
+
+        self.adv_fold = widgets.Disclosure("Advanced")
+        self.kerf = self._spin(0, 1, 0, decimals=2,
+                               tip="Width of material the beam burns away. Outlines are cut half "
+                               "of this further out and holes half of this further in, so parts "
+                               "come out at the size you drew. 0 = cut exactly on the line.")
+        self.kerf.setSingleStep(0.01)
+        self.kerf.valueChanged.connect(self.on_setting_edit)
+        self.free = QCheckBox("Cut each part free, border")
+        self.free.setToolTip("Cuts a rectangle around each part, last, so it drops out of the "
+                             "sheet (e.g. a stencil). The border is the distance from the "
+                             "part's edge.")
+        self.free_mm = self._spin(0.5, 50, 5)
+        fr_row = QHBoxLayout()
+        fr_row.addWidget(self.free, 1)
+        fr_row.addWidget(self.free_mm)
+        self.free.toggled.connect(self.on_free_changed)
+        self.free_mm.valueChanged.connect(self.on_free_changed)
+        self.burn = QCheckBox("Burn holes out instead of cutting round them")
+        self.burn.setToolTip("Fills each hole with lines 0.15 mm apart. Tested on 7 mil mylar: "
+                             "holes come out open. Masking tape on the back still gives the "
+                             "cleanest stencil.")
+        self.spread = QCheckBox("Spread the heat (thin film)")
+        self.spread.setToolTip("For thin film like mylar stencils: each hole is followed by one "
+                               "far away, so the thin bridges between holes don't melt.")
+        self.air = QCheckBox("Air assist")
+        self.air.setChecked(True)
+        self.air.setToolTip("SmartAIR blows air at the cut: cleaner, faster cuts in acrylic "
+                            "and wood.")
+        self.autofocus = QCheckBox("Auto focus first (needs the pin)")
+        f = self._form()
+        f.addRow(self._label("Kerf"), self.kerf)
+        self.adv_fold.body.addLayout(f)
+        self.adv_fold.body.addLayout(fr_row)
+        for w in (self.burn, self.spread, self.air, self.autofocus):
+            self.adv_fold.add(w)
+        sb = self._tool_button("Save as material…", "Keep these settings as a preset",
+                               self.save_material)
+        self.adv_fold.add(sb)
+        self.mat_sec.add(self.adv_fold)
+        col.addWidget(self.mat_sec)
+
+        # --- the head
+        self.head_fold = widgets.Disclosure("Move the head (laser off)")
+        grid = QGridLayout()
+        grid.setSpacing(theme.GAP_XS)
+        self.jog_step = QComboBox()
+        self.jog_step.addItems(["0.5", "1", "5", "10", "50", "100"])
+        self.jog_step.setCurrentText("10")
+        self.jog_buttons = []
+        for text, r, c, dx, dy in (("↑", 0, 1, 0, -1), ("←", 1, 0, -1, 0),
+                                   ("→", 1, 2, 1, 0), ("↓", 2, 1, 0, 1)):
+            b = QPushButton(text)
+            b.setFixedSize(40, 30)
+            b.setToolTip("Move the head by the step (↑ = towards the back). With no part "
+                         "selected the arrow keys do the same (Shift = 10x)")
+            b.clicked.connect(lambda _=False, dx=dx, dy=dy: self.jog(dx, dy))
+            grid.addWidget(b, r, c)
+            self.jog_buttons.append(b)
+        home = QPushButton("0,0")
+        home.setFixedSize(40, 30)
+        home.setToolTip("Move the head to the 0 point (back left)")
+        home.clicked.connect(lambda: self.move_head(0, 0))
+        grid.addWidget(home, 1, 1)
+        self.jog_buttons.append(home)
+        grid.addWidget(QLabel("step mm"), 0, 3)
+        grid.addWidget(self.jog_step, 1, 3)
+        self.head_text = QLabel("head: –")
+        grid.addWidget(self.head_text, 2, 3)
+        self.head_fold.body.addLayout(grid)
+        self.head_fold.setToolTip("Double-click the bed, or right-click → Move head here, to "
+                                  "send the head to that spot.")
+        col.addWidget(self.head_fold)
+        col.addStretch(1)
+
+        panel = QWidget()
+        panel.setLayout(col)
+        self.panel_scroll = QScrollArea()
+        self.panel_scroll.setWidget(panel)
+        self.panel_scroll.setWidgetResizable(True)
+        self.panel_scroll.setFrameShape(QFrame.NoFrame)
+        self.panel_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+    def _build_foot(self):
+        """Fixed at the bottom: notes, problems, the laser's state, Send."""
+        self.foot = QWidget()
+        foot = QVBoxLayout(self.foot)
+        foot.setContentsMargins(0, 0, 0, 0)
+        foot.setSpacing(theme.GAP_S)
+        self.notes = QLabel("")
+        self.notes.setWordWrap(True)
+        self.notes.setVisible(False)
+        foot.addWidget(self.notes)
+        self.problem_list = QListWidget()
+        self.problem_list.setVisible(False)
+        self.problem_list.setMaximumHeight(96)
+        self.problem_list.setWordWrap(True)
+        self.problem_list.setToolTip("Click a problem to select the part it is about")
+        self.problem_list.itemClicked.connect(self.on_problem_clicked)
+        self.problem_list.setStyleSheet(f"color: {theme.CAUTION}")
+        foot.addWidget(self.problem_list)
+        srow = QHBoxLayout()
+        srow.setSpacing(theme.GAP_S)
+        self.status_dot = widgets.Dot("idle")
+        srow.addWidget(self.status_dot, 0, Qt.AlignTop)
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.status.setStyleSheet(f"color: {theme.TEXT_2}")
+        srow.addWidget(self.status, 1)
+        foot.addLayout(srow)
+        self.send_btn = widgets.button("Send to laser", kind="primary", on=self.send)
+        self.send_btn.setMinimumHeight(40)
+        foot.addWidget(self.send_btn)
+        row = QHBoxLayout()
+        row.setSpacing(theme.GAP_XS)
+        fr = widgets.button("Frame", tip="Moves the head round each part's outline with the "
+                            "laser off. Turn on the red pointer to see it on the material.",
+                            on=self.frame)
+        self.travel_buttons = [fr]
+        self.save_btn = widgets.button("Save .gcc…", tip="The job as a file: works with or "
+                                       "without the laser connected.", on=self.save_job)
+        self.info_btn = widgets.button("Laser info", tip="Ask the laser for its settings line "
+                                       "(firmware, interface, offsets).", on=self.ask_info)
+        for w in (fr, self.save_btn, self.info_btn):
+            row.addWidget(w)
+        foot.addLayout(row)
+        self.info = QLabel("")
+        self.info.setWordWrap(True)
+        self.info.setVisible(False)
+        self.info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        foot.addWidget(self.info)
+
+    def _shortcut(self, key, fn):
+        a = QAction(self)
+        a.setShortcut(QKeySequence(key))
+        a.setShortcutContext(Qt.WidgetWithChildrenShortcut)
+        a.triggered.connect(lambda _=False: fn())
+        self.addAction(a)
+        return a
+
+    def _build_shortcuts(self):
+        # Arrow keys: with parts selected they nudge them (1 mm, Shift 10 mm);
+        # with none, they jog the head (Shift = 10x the step), presses in a
+        # row collected into one move. On this page only, never the mill's.
+        for key, dx, dy in (("Left", -1, 0), ("Right", 1, 0), ("Up", 0, -1), ("Down", 0, 1)):
+            for mod, k in (("", 1), ("Shift+", 10)):
+                self._shortcut(mod + key, lambda dx=dx * k, dy=dy * k: self.arrow(dx, dy))
+        for key, fn in ((QKeySequence.Delete, self.delete), ("Ctrl+R", self.rotate),
+                        ("F", self.view.fit), ("Shift+H", lambda: self.mirror("h")),
+                        ("Shift+V", lambda: self.mirror("v")), ("T", lambda: self.add_text()),
+                        ("Ctrl+D", self.duplicate), ("Ctrl+O", self.open_files)):
+            self._shortcut(key, fn)
+
+    def arrow(self, dx, dy):
+        """An arrow key: nudge the selected parts, or jog the head."""
+        if self.selected() and self.view.tool is None:
+            self.nudge(dx, dy)
+        else:
+            self.jog(dx, dy)
+
+    def nudge(self, dx, dy):
+        sel = self.selected()
+        if not sel:
+            return
+        self.remember(merge="nudge")
+        self._placing = True
+        try:
+            for it in sel:
+                it.setPos(it.part.x + dx, it.part.y + dy)
+        finally:
+            self._placing = False
+
+    def _sync_stencil_menu(self):
+        got = self.board()
+        sides = self.paste_sides(got[0]) if got else []
+        acts = self.stencil_menu.actions()
+        acts[0].setEnabled("top" in sides)
+        acts[1].setEnabled("bottom" in sides)
+        acts[2].setEnabled(len(sides) == 2)
+
+    def on_problem_clicked(self, item):
+        target = item.data(Qt.UserRole)
+        if target is None:
+            return
+        for it in self.items:
+            if id(it.part) == target:
+                self.scene.clearSelection()
+                it.setSelected(True)
+                self.view.centerOn(it)
+                return
+
     # ---------- visibility: no polling while hidden ----------
     def showEvent(self, e):
         super().showEvent(e)
@@ -822,6 +1017,15 @@ class Co2Page(QWidget):
             self.ruler_zones.append(z)
         o = self.scene.addEllipse(-3, -3, 6, 6, QPen(QColor(theme.DANGER), 0), QBrush(QColor(theme.DANGER)))
         o.setToolTip("Laser 0 point (back left)")
+        self.empty_hint = QGraphicsSimpleTextItem(
+            "Drag a DXF or SVG here, draw a shape (R, O, P, L), or add text (T)")
+        self.empty_hint.setBrush(QColor(theme.TEXT_4))
+        self.empty_hint.setScale(1.1)
+        r = self.empty_hint.boundingRect()
+        self.empty_hint.setPos(BED_W / 2 - r.width() * 1.1 / 2, BED_H / 2 - r.height() * 1.1 / 2)
+        self.empty_hint.setZValue(-7)
+        self.empty_hint.setAcceptedMouseButtons(Qt.NoButton)
+        self.scene.addItem(self.empty_hint)
         self.sheet_item = QGraphicsRectItem()
         self.sheet_item.setBrush(QColor(180, 118, 60, 50))
         self.sheet_item.setPen(QPen(QColor(theme.COPPER), 0, Qt.DashLine))
@@ -890,27 +1094,121 @@ class Co2Page(QWidget):
         self.items[-1].setSelected(True)
         self.check()
 
-    def add_board_stencil(self):
-        """The loaded board's paste stencil, ready for mylar."""
+    def paste_sides(self, folder) -> list[str]:
+        """Sides of ``folder`` with paste openings (read once per folder)."""
+        from gerber2rml.engine.gcc_spirit.board import paste_sides
+        key = str(folder)
+        if key not in self._paste_sides:
+            try:
+                self._paste_sides[key] = paste_sides(folder)
+            except OSError:
+                self._paste_sides[key] = []
+        return self._paste_sides[key]
+
+    def shrink(self) -> tuple[float, float]:
+        """(pct, mm) the paste openings are made smaller by (the panel's setting)."""
+        k, v = self.shrink_kind.currentIndex(), self.shrink_val.value()
+        return (v if k == 1 else 0.0, v if k == 2 else 0.0)
+
+    def make_stencils(self, sides, name=None):
+        """Stencil parts for ``sides`` ([None] = whichever has paste) of the
+        loaded board, and the notes. Raises the stencil's errors."""
         from gerber2rml.engine.gcc_spirit.board import stencil_part
+        folder, bname = self.board()
+        pct, mm = self.shrink()
+        parts, notes = [], []
+        for side in sides:
+            if len(sides) > 1:
+                nm = f"{bname} {side} stencil" if bname else None
+            else:
+                nm = f"{bname} stencil" if bname else None
+            part, n = stencil_part(folder, side=side, name=name or nm, shrink_pct=pct,
+                                   shrink_mm=mm)
+            parts.append(part)
+            notes += n
+        return parts, notes
+
+    def add_board_stencil(self, side: str | None = None, tag: str = "stencil"):
+        """The loaded board's paste stencil, ready for mylar. ``side`` "top",
+        "bottom" or "both"; None: every side that has paste openings (both
+        when the board has paste on both). Returns the first part, or None."""
         from gerber2rml.engine.stencil import StencilError
         got = self.board()
         if not got:
             self.show_notes("Open a KiCad Gerber folder first (File → Open): the stencil is "
                             "made from its paste and Edge.Cuts layers.", warn=True)
             return None
-        folder, name = got
+        folder, _name = got
+        if side is None:
+            sides = self.paste_sides(folder) or [None]
+        elif side == "both":
+            sides = ["top", "bottom"]
+        else:
+            sides = [side]
         try:
-            part, notes = stencil_part(folder, name=f"{name} stencil" if name else None)
+            parts, notes = self.make_stencils(sides)
         except (StencilError, ValueError, OSError) as e:
             self.show_notes(str(e), warn=True)
             return None
+        for part in parts:
+            part.tag = tag
         if materials.STENCIL_MATERIAL in self.mats:
             self.material.setCurrentText(materials.STENCIL_MATERIAL)
         self.free.setChecked(True)
-        self.add_parts([part])
+        self.add_parts(parts)
+        self.show_notes("\n".join(notes), warn=len(notes) > len(parts))
+        return parts[0]
+
+    def _stencil_item(self):
+        sel = self.selected()
+        if len(sel) == 1 and (sel[0].part.params or {}).get("kind") == "stencil":
+            return sel[0]
+        return None
+
+    def _restencil(self, it, side=None):
+        """``it``'s stencil made again (another side, other openings), in place."""
+        from gerber2rml.engine.gcc_spirit.board import stencil_part
+        from gerber2rml.engine.stencil import StencilError
+        prm = it.part.params
+        side = side or prm["side"]
+        pct, mm = self.shrink()
+        name = it.part.name
+        if side != prm["side"]:
+            name = name.replace(f" {prm['side']} ", f" {side} ")
+        try:
+            new, notes = stencil_part(prm["folder"], side=side, name=name, shrink_pct=pct,
+                                      shrink_mm=mm)
+        except (StencilError, ValueError, OSError) as e:
+            self.show_notes(str(e), warn=True)
+            return
+        self.remember(merge="shrink" if side == prm["side"] else None)
+        q = it.part.copy()
+        q.set_raw(new.raw)
+        q.params, q.name = new.params, new.name
+        self.apply_part(it, q)
         self.show_notes("\n".join(notes), warn=len(notes) > 1)
-        return part
+
+    def switch_stencil_side(self):
+        it = self._stencil_item()
+        if it is not None:
+            prm = it.part.params
+            self._restencil(it, "top" if prm["side"] == "bottom" else "bottom")
+
+    def add_other_side(self):
+        it = self._stencil_item()
+        if it is None:
+            return
+        other = "top" if it.part.params["side"] == "bottom" else "bottom"
+        self.add_board_stencil(other)
+
+    def on_shrink_edit(self, *_):
+        if self._syncing:
+            return
+        self.shrink_val.setSuffix(" %" if self.shrink_kind.currentIndex() == 1 else " mm")
+        self.shrink_val.setEnabled(self.shrink_kind.currentIndex() > 0)
+        it = self._stencil_item()
+        if it is not None:
+            self._restencil(it)
 
     def add_board_silk(self):
         """The loaded board's top silkscreen, to engrave, its outline a guide."""
@@ -971,38 +1269,98 @@ class Co2Page(QWidget):
         if not shiboken_valid(self.sx):
             return                      # torn down
         sel = self.selected()
-        enabled = len(sel) == 1
-        for w in (self.sx, self.sy, self.mode, self.sw, self.sh, self.sang, self.lock):
-            w.setEnabled(enabled)
-        self.rot_btn.setEnabled(bool(sel))
-        self.mirror_h_btn.setEnabled(bool(sel))
-        self.mirror_v_btn.setEnabled(bool(sel))
-        self.handles.attach(sel[0] if enabled and self.view.tool is None else None)
-        self.shape_btn.setEnabled(enabled and bool(sel[0].part.params))
-        self.lines_btn.setEnabled(enabled)
-        if not enabled:
-            self.sel_name.setText(f"{len(sel)} selected" if sel else "– (click a part)")
+        one = len(sel) == 1
+        self.part_sec.setVisible(one)
+        self.multi_sec.setVisible(len(sel) > 1)
+        self.sheet_sec.setVisible(not sel)
+        for w in (self.sx, self.sy, self.mode, self.sang):
+            w.setEnabled(one)
+        resizable = one and self.can_resize(sel[0])
+        for w in (self.sw, self.sh):
+            w.setEnabled(resizable)
+        self.lock.setEnabled(resizable and not self.keeps_aspect(sel[0]))
+        if one and self.keeps_aspect(sel[0]):
+            self.lock.setChecked(True)
+        for b in (self.rot_btn, self.mirror_h_btn, self.mirror_v_btn):
+            b.setEnabled(bool(sel))
+        self.handles.attach(sel[0] if one and self.view.tool is None else None)
+        drawn = one and (sel[0].part.params or {}).get("kind") in shapes.KINDS
+        self.shape_btn.setVisible(bool(drawn))
+        self.lines_btn.setEnabled(one)
+        self.stencil_box.setVisible(self._stencil_item() is not None)
+        if len(sel) > 1:
+            self.multi_label.setText(f"{len(sel)} parts selected")
+        self.sel_name.setText(sel[0].part.name if one else "")
+        if not one:
             self.sel_size.setText("")
+            self.shape_rows(None)
             return
         it = sel[0]
         self._syncing = True
-        self.sel_name.setText(it.part.name)
-        w, h = it.part.size()
-        self.sel_size.setText(self.part_summary(it.part))
-        self.sx.setValue(it.part.x)
-        self.sy.setValue(it.part.y)
-        self.sw.setValue(w)
-        self.sh.setValue(h)
-        ang = it.part.rot % 360
-        self.sang.setValue(ang - 360 if ang > 180 else ang)
-        self.mode.setCurrentIndex(MODES.index(it.part.mode))
-        self._syncing = False
+        try:
+            w, h = it.part.size()
+            self.sel_size.setText(self.part_summary(it.part))
+            self.sx.setValue(it.part.x)
+            self.sy.setValue(it.part.y)
+            self.sw.setValue(w)
+            self.sh.setValue(h)
+            ang = it.part.rot % 360
+            self.sang.setValue(ang - 360 if ang > 180 else ang)
+            self.mode.setCurrentIndex(MODES.index(it.part.mode))
+            self.shape_rows(it.part)
+            st = self._stencil_item()
+            if st is not None:
+                prm = st.part.params
+                other = "top" if prm["side"] == "bottom" else "bottom"
+                self.side_label.setText(prm["side"].capitalize()
+                                        + (" (mirrored)" if prm["side"] == "bottom" else ""))
+                there = other in self.paste_sides(prm["folder"])
+                self.side_switch.setText(f"Switch to {other}")
+                self.side_add.setText(f"Add {other} too")
+                self.side_switch.setEnabled(there)
+                self.side_add.setEnabled(there)
+                pct, mm = prm.get("shrink_pct", 0), prm.get("shrink_mm", 0)
+                self.shrink_kind.setCurrentIndex(1 if pct else 2 if mm else 0)
+                if pct or mm:
+                    self.shrink_val.setValue(pct or mm)
+                self.shrink_val.setSuffix(" %" if pct else " mm")
+                self.shrink_val.setEnabled(bool(pct or mm))
+                self.stencil_unlock.setChecked(bool(prm.get("unlocked")))
+        finally:
+            self._syncing = False
+
+    def shape_rows(self, part):
+        """The corner radius and sides fields: for a drawn shape that has them."""
+        kind = ((part.params or {}).get("kind") if part is not None else None)
+        self.r_row.setVisible(kind == "rounded")
+        self.n_row.setVisible(kind == "polygon")
+        if kind == "rounded":
+            self.sr.setValue(float(part.params.get("r", 0)))
+        if kind == "polygon":
+            self.sn.setValue(int(part.params.get("sides", 6)))
+
+    def on_shape_field(self, key, value):
+        if self._syncing:
+            return
+        sel = self.selected()
+        if len(sel) != 1 or not sel[0].part.params:
+            return
+        it = sel[0]
+        self.remember(merge=key)
+        q = it.part.copy()
+        q.params = dict(q.params, **{key: value})
+        colour = next(iter(q.raw), shapes.CUT)
+        q.set_raw(shapes.shape_raw(q.params, colour))
+        self.apply_part(it, q)
 
     def part_summary(self, part) -> str:
         """One line under the part's name: what it is."""
         bits = []
-        if part.params:
+        kind = (part.params or {}).get("kind")
+        if kind in shapes.KINDS:
             bits.append(shapes.describe(part.params))
+        elif kind == "stencil":
+            bits.append("paste stencil: size locked to the board")
         if part.sx < 0 or part.sy < 0:
             bits.append("mirrored")
         n_open = shapes.open_paths(part.raw)
@@ -1014,7 +1372,7 @@ class Co2Page(QWidget):
         if self._syncing:
             return
         sel = self.selected()
-        if len(sel) != 1:
+        if len(sel) != 1 or not self.can_resize(sel[0]):
             return
         it = sel[0]
         w0, h0 = it.part.size()
@@ -1049,6 +1407,24 @@ class Co2Page(QWidget):
             q = it.part.copy()
             q.mirror(axis)
             self.apply_part(it, q)
+
+    def can_resize(self, item) -> bool:
+        """A stencil keeps the board's size (its pads must match) until unlocked."""
+        prm = item.part.params or {}
+        return not (prm.get("kind") == "stencil" and not prm.get("unlocked"))
+
+    def keeps_aspect(self, item) -> bool:
+        """Only a drawn shape stretches; an imported drawing scales evenly."""
+        return (item.part.params or {}).get("kind") not in shapes.KINDS
+
+    def on_unlock(self, on):
+        if self._syncing:
+            return
+        it = self._stencil_item()
+        if it is not None:
+            self.remember()
+            it.part.params = dict(it.part.params, unlocked=bool(on))
+            self.on_selection()
 
     def apply_part(self, item, part):
         """``item`` takes on ``part`` (a resized / turned copy of its own)."""
@@ -1273,7 +1649,11 @@ class Co2Page(QWidget):
         fwd_old, _ = part.transform()
         o_old = fwd_old((0.0, 0.0))
         part.set_raw(raw)
-        part.params = None                  # no longer the shape it was drawn as
+        was = (part.params or {}).get("kind")
+        if was in shapes.KINDS:
+            part.params = None              # no longer the shape it was drawn as
+            self.show_notes(f"{part.name} is now plain lines: its size and corners are no "
+                            "longer a shape's numbers. Ctrl+Z brings the shape back.")
         if keep_place:
             fwd_new, _ = part.transform()
             o_new = fwd_new((0.0, 0.0))
@@ -1341,39 +1721,67 @@ class Co2Page(QWidget):
 
     # ---------- checks ----------
     def problems(self) -> list[str]:
+        return [text for text, _ in self.problem_items()]
+
+    def problem_items(self) -> list[tuple[str, list]]:
+        """(words, the parts it is about) for everything to look at before
+        sending."""
         out = []
         sw, sh = self.sheet_w.value(), self.sheet_h.value()
         rects = []
         m = self.free_margin()
         for it in self.items:
-            w, h = it.part.size()
-            x, y = it.part.x - m, it.part.y - m
+            part = it.part
+            w, h = part.size()
+            x, y = part.x - m, part.y - m
             w, h = w + 2 * m, h + 2 * m
             if x < -0.01 or y < -0.01:
-                out.append(f"{it.part.name}: the cut-free border runs off the sheet edge")
+                out.append((f"{part.name}: the cut-free border runs off the sheet edge", [part]))
             if x < RULER_X - 0.01 or y < RULER_Y - 0.01:
-                out.append(f"{it.part.name} is over the laser's ruler "
-                           f"(keep X ≥ {RULER_X:g}, Y ≥ {RULER_Y:g} mm)")
+                out.append((f"{part.name} is over the laser's ruler "
+                            f"(keep X ≥ {RULER_X:g}, Y ≥ {RULER_Y:g} mm)", [part]))
             if x + w > sw + 0.01 or y + h > sh + 0.01:
-                out.append(f"{it.part.name} sticks out of the sheet")
-            rects.append((it.part.name, x, y, x + w, y + h))
+                out.append((f"{part.name} sticks out of the sheet", [part]))
+            if ENGRAVE in part.local() and any(
+                    not shapes.is_closed(pl) for pl in part.local()[ENGRAVE]):
+                out.append((f"{part.name}: open lines can't be engraved (filled); they are "
+                            "left out. Set its Lines to Cut or Score to burn them.", [part]))
+            rects.append((part, x, y, x + w, y + h))
         for i, a in enumerate(rects):
             for b in rects[i + 1:]:
                 if a[1] < b[3] - 0.01 and b[1] < a[3] - 0.01 and a[2] < b[4] - 0.01 \
                         and b[2] < a[4] - 0.01:
-                    out.append(f"{a[0]} overlaps {b[0]}")
+                    out.append((f"{a[0].name} overlaps {b[0].name}", [a[0], b[0]]))
         box = self.engrave_area()
         if box:
             # the laser sweeps the whole bitmap: engravings far apart take as
             # long as one the size of the box round them
-            drawn = sum(it.part.size()[0] * it.part.size()[1] for it in self.items
-                        if ENGRAVE in it.part.local())
+            eng = [it.part for it in self.items if ENGRAVE in it.part.local()]
+            drawn = sum(p.size()[0] * p.size()[1] for p in eng)
             bw, bh = box[2] - box[0], box[3] - box[1]
             if bw * bh > 4 * drawn + 100:
-                out.append(f"the engraving sweeps {bw:.0f} × {bh:.0f} mm: engravings far "
-                           f"apart take as long as one that big. Put them together, or "
-                           f"engrave them one at a time.")
+                out.append((f"the engraving sweeps {bw:.0f} × {bh:.0f} mm: engravings far "
+                            f"apart take as long as one that big. Put them together, or "
+                            f"engrave them one at a time.", eng))
         return out
+
+    def show_problems(self, probs):
+        """The problems as a short list (click one to select its part), and
+        the parts they are about tinted on the bed."""
+        bad = {id(p) for _, parts in probs for p in parts}
+        if bad != self._bad:
+            self._bad = bad
+            for it in self.items:
+                it.update()
+        texts = [t for t, _ in probs]
+        if texts == [self.problem_list.item(i).text() for i in range(self.problem_list.count())]:
+            return
+        self.problem_list.clear()
+        for text, parts in probs:
+            li = QListWidgetItem("⚠ " + text)
+            li.setData(Qt.UserRole, id(parts[0]) if len(parts) else None)
+            self.problem_list.addItem(li)
+        self.problem_list.setVisible(bool(probs))
 
     def send_text(self) -> str:
         """The Send button's words: one job, or which of two comes next."""
@@ -1414,29 +1822,26 @@ class Co2Page(QWidget):
         if key == self._auto_board:
             return None
         self._auto_board = key
-        from gerber2rml.engine.stencil import paste_layer_path
-        try:
-            if not (paste_layer_path(folder, "bottom") or paste_layer_path(folder, "top")):
-                return None
-        except OSError:
-            return None
         for old in [it for it in self.items if it.part.tag == "auto-stencil"]:
             self.scene.removeItem(old)
             self.items.remove(old)
-        part = self.add_board_stencil()
-        if part is not None:
-            part.tag = "auto-stencil"
-        return part
+        if not self.paste_sides(folder):
+            self.check()
+            return None
+        return self.add_board_stencil(tag="auto-stencil")
 
     def refresh_status(self):
         self.node, self.node_note = self.find_node()
-        probs = self.problems()
-        msg = self.node_note
-        if not self.items:
-            msg += "\nAdd parts, or Board stencil, to start."
-        if probs:
-            msg += "\n⚠ " + "\n⚠ ".join(probs[:5])
-        self.status.setText(msg)
+        probs = self.problem_items()
+        self.status.setText(self.node_note)
+        self.status_dot.set_state("live" if self.node else "idle")
+        self.show_problems(probs)
+        self.empty_hint.setVisible(not self.items)
+        used = {op for it in self.items for op in it.part.local()} | (
+            {"cut"} if self.free_margin() > 0 else set())
+        for op, widgets_ in self.pen_rows.items():
+            for w in widgets_:
+                w.setVisible(not self.items or op in used)
         have = bool(self.items)
         self.send_btn.setEnabled(have and self.node is not None and not self.sending)
         if not self.sending:
@@ -1582,11 +1987,11 @@ class Co2Page(QWidget):
         self.kerf.setValue(float(m.get("kerf", 0.0)))
         self.spread.setChecked(bool(m.get("spread", m.get("spread_heat", False))))
         self._syncing = False
-        self.verified.setText("✔ tested settings" if m.get("verified") else
-                              "⚠ untested guess: try on a scrap first")
+        self.verified.setText("✔ tested" if m.get("verified") else "⚠ untested")
         self.verified.setStyleSheet(f"color: {theme.VERIFIED if m.get('verified') else theme.CAUTION}")
         self.verified.setToolTip(
-            "Tested settings are for cutting and scoring." + (
+            ("" if m.get("verified") else "An untested guess: try it on a scrap first. ")
+            + "Tested settings are for cutting and scoring." + (
                 "" if m.get(ENGRAVE) else
                 " Engraving has no tested setting for this material yet: the default "
                 "(50 % power, 50 % speed, 400 ppi) is where the test 'F' was engraved. "
@@ -1603,7 +2008,7 @@ class Co2Page(QWidget):
 
     def on_setting_edit(self):
         if not self._syncing:
-            self.verified.setText("✎ edited (not saved)")
+            self.verified.setText("✎ edited")
             self.verified.setStyleSheet(f"color: {theme.TEXT_3}")
 
     def settings(self) -> dict[str, PenSetting]:

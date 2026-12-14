@@ -5,9 +5,15 @@ Alt resizes about the centre); the round knob just outside the top-right
 corner turns the part (Shift: 15 degree steps). The handles keep their size
 on screen whatever the zoom.
 
+A rounded rectangle also gets a small diamond on its top edge: drag it to
+change the corner radius. While a handle is dragged the new size (or angle)
+is shown beside the mouse.
+
 The host provides ``begin_drag()``, ``end_drag()``, ``apply_part(item, part)``
-(make ``item`` take on ``part``, a worked-out copy) and the items' ``.part``
-(layout.Part: ``copy``, ``size``, ``scale_to``, ``turn_to``).
+(make ``item`` take on ``part``, a worked-out copy), ``can_resize(item)``,
+``keeps_aspect(item)`` (an imported drawing scales evenly; a drawn shape
+need not) and the items' ``.part`` (layout.Part: ``copy``, ``size``,
+``scale_to``, ``turn_to``, ``params``).
 """
 from __future__ import annotations
 
@@ -15,7 +21,12 @@ import math
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QPen
-from PySide6.QtWidgets import QGraphicsEllipseItem, QGraphicsItem, QGraphicsRectItem
+from PySide6.QtGui import QPolygonF
+from PySide6.QtWidgets import (QGraphicsEllipseItem, QGraphicsItem, QGraphicsPolygonItem,
+                               QGraphicsRectItem, QGraphicsSimpleTextItem)
+from PySide6.QtCore import QPointF
+
+from gerber2rml.engine.gcc_spirit import shapes
 
 from gerber2rml.gui2 import theme
 
@@ -108,6 +119,19 @@ class _Knob(_Grip, QGraphicsEllipseItem):
         self.setPen(pen)
 
 
+class _Diamond(_Grip, QGraphicsPolygonItem):
+    def __init__(self, owner):
+        QGraphicsPolygonItem.__init__(self, QPolygonF([QPointF(0, -6), QPointF(6, 0),
+                                                       QPointF(0, 6), QPointF(-6, 0)]))
+        self._init_grip(owner, "radius")
+        self.setCursor(Qt.SizeHorCursor)
+        self.setToolTip("Drag to change the corner radius")
+        self.setBrush(QBrush(QColor(theme.CAUTION)))
+        pen = QPen(QColor(theme.PRIMARY), 0)
+        pen.setCosmetic(True)
+        self.setPen(pen)
+
+
 class Handles:
     def __init__(self, host, scene):
         self.host = host
@@ -115,23 +139,53 @@ class Handles:
         self._start = None
         self.grips = {r: _Square(self, r) for r in ROLES}
         self.grips["rot"] = _Knob(self)
+        self.grips["radius"] = _Diamond(self)
         for g in self.grips.values():
             g.setVisible(False)
             scene.addItem(g)
+        self.readout = QGraphicsSimpleTextItem("")
+        self.readout.setFlag(QGraphicsItem.ItemIgnoresTransformations)
+        self.readout.setBrush(QColor(theme.CAUTION))
+        self.readout.setZValue(81)
+        self.readout.setVisible(False)
+        scene.addItem(self.readout)
 
+    def _radius_spot(self, p):
+        """Where the radius diamond sits: on the top edge, r in from the left
+        corner (a rounded rectangle that is not turned or mirrored only)."""
+        prm = p.params or {}
+        if prm.get("kind") != "rounded" or p.rot % 360 != 0 or p.sx < 0 or p.sy < 0:
+            return None
+        w, _h = p.size()
+        r = float(prm.get("r", 0))
+        return p.x + max(r, min(w / 2, 2.0)) if r <= 0 else p.x + r, p.y
     def attach(self, item):
         """Handles on ``item`` (a part item), or none."""
         self.item = item
         self.place()
 
     def place(self):
+        try:
+            import shiboken6
+            if not all(shiboken6.isValid(g) for g in self.grips.values()):
+                return                      # the scene has gone
+        except ImportError:                 # pragma: no cover
+            pass
         it = self.item
         ok = it is not None and it.scene() is not None
+        resize = ok and self.host.can_resize(it)
         for role, g in self.grips.items():
-            g.setVisible(ok)
-            if not ok:
+            show = ok and (role == "rot" or resize)
+            if role == "radius" and show:
+                spot = self._radius_spot(it.part)
+                show = spot is not None
+            g.setVisible(show)
+            if not show:
                 continue
             p = it.part
+            if role == "radius":
+                g.setPos(*spot)
+                continue
             w, h = p.size()
             fx, fy = ROLES.get(role, (1, 0))
             g.setPos(p.x + fx * w, p.y + fy * h)
@@ -153,16 +207,28 @@ class Handles:
             d = turn_angle(centre, (sx, sy), (pt.x(), pt.y()),
                            snap=bool(mods & Qt.ShiftModifier))
             q.turn_to(part0.rot + d)
+            text = f"{q.rot % 360:.1f}°"
+        elif role == "radius":
+            r = max(0.0, min(pt.x() - box[0], box[2] / 2, box[3] / 2))
+            q.params = dict(q.params, r=round(r, 2))
+            q.set_raw(shapes.shape_raw(q.params, next(iter(q.raw), shapes.CUT)))
+            text = f"corner {q.params['r']:.2f} mm"
         else:
-            nx, ny, nw, nh = resize_box(box, role, pt.x() - sx, pt.y() - sy,
-                                        keep=bool(mods & Qt.ShiftModifier),
+            keep = bool(mods & Qt.ShiftModifier) or self.host.keeps_aspect(self.item)
+            nx, ny, nw, nh = resize_box(box, role, pt.x() - sx, pt.y() - sy, keep=keep,
                                         centre=bool(mods & Qt.AltModifier))
             q.scale_to(nw, nh)
             q.x, q.y = nx, ny
+            w, h = q.size()
+            text = f"{w:.1f} × {h:.1f} mm"
         self.host.apply_part(self.item, q)
         self.place()
+        self.readout.setText(text)
+        self.readout.setPos(pt.x(), pt.y())
+        self.readout.setVisible(True)
 
     def drop(self):
+        self.readout.setVisible(False)
         if self._start is not None:
             self._start = None
             self.host.end_drag()

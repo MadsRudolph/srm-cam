@@ -126,7 +126,9 @@ def test_ruler_warning(app, laser):
     p.add_parts([square()])
     p.items[0].setPos(0.5, 40)
     assert any("ruler" in s for s in p.problems())
-    assert "ruler" in p.status.text()
+    texts = [p.problem_list.item(i).text() for i in range(p.problem_list.count())]
+    assert any("ruler" in x for x in texts) and p.problem_list.isVisibleTo(p)
+    assert id(p.items[0].part) in p._bad                  # tinted on the bed
     p.items[0].setPos(40, 40)
     assert not any("ruler" in s for s in p.problems())
     p.close()
@@ -273,7 +275,8 @@ def test_text_button_asks_for_the_text(app, monkeypatch):
     monkeypatch.setattr(co2_page.QInputDialog, "getText", lambda *a, **k: ("Hej", True))
     monkeypatch.setattr(co2_page.QInputDialog, "getDouble", lambda *a, **k: (6.0, True))
     p = page(app)
-    (btn,) = [b for b in p.findChildren(co2_page.QPushButton) if b.text() == "Text…"]
+    from PySide6.QtWidgets import QAbstractButton
+    (btn,) = [b for b in p.findChildren(QAbstractButton) if b.text() == "Text…"]
     btn.click()
     assert len(p.items) == 1 and p.items[0].part.name == "Hej"
     p.close()
@@ -746,4 +749,145 @@ def test_part_name_is_not_drawn_on_the_bed(app):
     it = p.items[0]
     assert not any(isinstance(c, QGraphicsSimpleTextItem) for c in it.childItems())
     assert it.toolTip() == "my part"
+    p.close()
+
+
+# ------------------------------------------------------------ the panel, both-sides stencils
+def both_sides(tmp_path):
+    import shutil
+    d = tmp_path / "both"
+    shutil.copytree(WROOM, d)
+    (d / "wroom_coupon-F_Paste.gtp").write_bytes((d / "wroom_coupon-B_Paste.gbp").read_bytes())
+    return d
+
+
+def test_the_panel_follows_the_selection(app):
+    p = page(app)
+    assert p.sheet_sec.isVisibleTo(p) and not p.part_sec.isVisibleTo(p)
+    p.add_parts([square("a"), square("b")])
+    p.scene.clearSelection()
+    p.items[0].setSelected(True)
+    assert p.part_sec.isVisibleTo(p) and not p.sheet_sec.isVisibleTo(p)
+    p.items[1].setSelected(True)
+    assert p.multi_sec.isVisibleTo(p) and "2 parts" in p.multi_label.text()
+    # only the rows the job uses
+    assert not p.pen_rows["cut"][1].isHidden() and p.pen_rows["engrave"][1].isHidden()
+    p.close()
+
+
+def test_problem_click_selects_the_part(app):
+    p = page(app)
+    p.add_parts([square("a"), square("b")])
+    p.items[1].setPos(p.items[0].part.x, p.items[0].part.y)
+    p.scene.clearSelection()
+    rows = [p.problem_list.item(i) for i in range(p.problem_list.count())]
+    (ov,) = [r for r in rows if "overlaps" in r.text()]
+    p.on_problem_clicked(ov)
+    assert len(p.selected()) == 1
+    p.close()
+
+
+def test_a_board_with_paste_on_both_sides(app, laser, tmp_path):
+    d = both_sides(tmp_path)
+    p = page(app, board=lambda: (d, "wroom"))
+    names = sorted(it.part.name for it in p.items)       # both put there by themselves
+    assert names == ["wroom bottom stencil", "wroom top stencil"]
+    assert p.problems() == []                            # side by side, no overlap
+    p._sync_stencil_menu()
+    assert all(a.isEnabled() for a in p.stencil_menu.actions())
+    # the panel shows the side and can switch it
+    top = [it for it in p.items if "top" in it.part.name][0]
+    p.scene.clearSelection()
+    top.setSelected(True)
+    assert p.stencil_box.isVisibleTo(p) and p.side_label.text() == "Top"
+    p.switch_stencil_side()
+    assert top.part.params["side"] == "bottom" and top.part.name == "wroom bottom stencil"
+    p.do_undo()
+    assert p.items[[i for i, it in enumerate(p.items) if "top" in it.part.name][0]].part \
+        .params["side"] == "top"
+    p.close()
+
+
+def test_menu_picks_one_side_and_another_board_replaces_all(app, laser, tmp_path):
+    d = both_sides(tmp_path)
+    loaded = [(d, "wroom")]
+    p = page(app, board=lambda: loaded[0])
+    assert len(p.items) == 2
+    loaded[0] = (WROOM, "plain")                         # bottom only
+    p.refresh_status()
+    assert [it.part.name for it in p.items] == ["plain stencil"]
+    p.items[0].setSelected(True)
+    p.delete()
+    loaded[0] = (d, "wroom")
+    p.refresh_status()                                   # a new board: both, by themselves
+    assert len(p.items) == 2
+    for it in p.items:
+        it.setSelected(True)
+    p.delete()
+    p.add_board_stencil("top")
+    assert [it.part.params["side"] for it in p.items] == ["top"]
+    p.close()
+
+
+def test_shrinking_a_selected_stencil(app, laser):
+    from shapely.geometry import Polygon
+    p = page(app, board=lambda: (WROOM, "wroom"))
+    it = p.items[0]
+    p.scene.clearSelection()
+    it.setSelected(True)
+    area = lambda: sum(Polygon(pl).area for pl in it.part.raw["#ff0000"])
+    full = area()
+    p.shrink_kind.setCurrentIndex(1)
+    p.shrink_val.setValue(20)
+    assert abs(area() / full - 0.64) < 0.01 and it.part.params["shrink_pct"] == 20
+    p.close()
+
+
+def test_stencil_size_is_locked_until_unlocked(app, laser):
+    p = page(app, board=lambda: (WROOM, "wroom"))
+    it = p.items[0]
+    p.scene.clearSelection()
+    it.setSelected(True)
+    assert not p.sw.isEnabled() and not p.handles.grips["se"].isVisible()
+    assert p.handles.grips["rot"].isVisible()          # turning is fine
+    p.stencil_unlock.setChecked(True)
+    assert p.sw.isEnabled() and p.handles.grips["se"].isVisible()
+    p.close()
+
+
+def test_imported_parts_scale_evenly(app):
+    p = page(app)
+    p.add_parts([Part("dxf", {"#ff0000": [rect(0, 0, 40, 20)]})])
+    p.items[0].setSelected(True)
+    assert p.lock.isChecked() and not p.lock.isEnabled()
+    p.sw.setValue(80)
+    assert [round(v, 6) for v in p.items[0].part.size()] == [80, 40]
+    p.close()
+
+
+def test_corner_radius_handle_and_field(app):
+    from PySide6.QtCore import QPointF, Qt
+    p = page(app)
+    p.add_drawn({"kind": "rounded", "w": 40, "h": 20, "r": 3}, (100, 100))
+    d = p.handles.grips["radius"]
+    assert d.isVisible() and abs(d.pos().x() - 103) < 1e-6
+    p.handles.grab("radius", d.pos())
+    p.handles.drag(QPointF(108, 100), Qt.NoModifier)
+    assert p.handles.readout.isVisible() and "corner" in p.handles.readout.text()
+    p.handles.drop()
+    assert p.items[0].part.params["r"] == 8 and p.sr.value() == 8
+    p.sr.setValue(2)
+    assert p.items[0].part.params["r"] == 2
+    p.do_undo()
+    assert p.items[0].part.params["r"] == 8
+    p.close()
+
+
+def test_deleting_a_side_says_plain_lines(app):
+    p = page(app)
+    p.add_drawn({"kind": "rect", "w": 40, "h": 20}, (100, 100))
+    p.edit_lines(p.items[0])
+    p.view.tool.lines = [("#ff0000", 0, 0)]
+    p.view.tool.delete()
+    assert "now plain lines" in p.notes.text()
     p.close()
