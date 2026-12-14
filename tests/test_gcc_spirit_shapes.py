@@ -116,3 +116,31 @@ def test_raw_level_edits_leave_the_original_alone():
     assert moved["#ff0000"][1][2] == (4, 4) and raw["#ff0000"][1][2] == (3, 3)
     (tri,) = shapes.delete_nodes(raw, [("#ff0000", 0, 2)])["#ff0000"][:1]
     assert len(tri) == 4
+
+
+# ------------------------------------------------------------ booleans, offset
+def _area(rings):
+    from shapely.geometry import Polygon
+    from gerber2rml.engine.gcc_spirit import raster
+    return sum(p.area for p in raster.fill_polygons(rings))
+
+
+def test_booleans():
+    a = [shapes.rect(10, 10)]
+    b = [[(x + 5, y) for x, y in shapes.rect(10, 10)]]
+    assert _area(shapes.boolean([a, b], "union")) == pytest.approx(150)
+    assert _area(shapes.boolean([a, b], "difference")) == pytest.approx(50)
+    assert _area(shapes.boolean([a, b], "intersection")) == pytest.approx(50)
+    hole = [[(x + 3, y + 3) for x, y in shapes.rect(4, 4)]]
+    ring = shapes.boolean([a, hole], "difference")
+    assert len(ring) == 2 and _area(ring) == pytest.approx(84)
+    assert shapes.boolean([[[(0, 0), (1, 1)]]], "union") == []      # open lines: no shape
+
+
+def test_offset_out_and_in_and_round_a_line():
+    out = shapes.offset([shapes.rect(10, 10)], 1, round_corners=False)
+    assert _area(out) == pytest.approx(144)
+    inn = shapes.offset([shapes.rect(10, 10)], -1)
+    assert _area(inn) == pytest.approx(64)
+    slot = shapes.offset([[(0, 0), (10, 0)]], 1)
+    assert _area(slot) == pytest.approx(20 + math.pi, rel=1e-3)

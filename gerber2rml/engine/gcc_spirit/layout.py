@@ -263,15 +263,22 @@ def plan_layers(parts: list[Part], settings: dict[str, PenSetting], passes: int 
                 bed: tuple[float, float] = (740.0, 460.0)) -> list[Layer]:
     """The layers make_job sends, in the order they run (score, then cut;
     holes before outlines; the cut-free frames last)."""
-    # per op: holes (cut first) and the rest (outlines, cut after the holes)
-    holes_by: dict[str, list[Polyline]] = {}
-    rest_by: dict[str, list[Polyline]] = {}
+    # per (op, setting): holes (cut first) and the rest (outlines, after the holes).
+    # A part with its own settings (``pens``) gets layers of its own.
+    holes_by: dict[tuple, list[Polyline]] = {}
+    rest_by: dict[tuple, list[Polyline]] = {}
+    setting_of: dict[tuple, PenSetting] = {}
     for p in parts:
         placed = {op: pls for op, pls in p.placed().items() if op in VECTOR_OPS}
         marks = placed.get("score", [])
         for op, pls in placed.items():
+            own = (p.pens or {}).get(op)
+            st = PenSetting(float(own["power"]), float(own["speed"]), int(own["ppi"])) \
+                if own else settings[op]
+            key = (op, None if not own else (st.power, st.speed, st.ppi))
+            setting_of[key] = st
             if op != "cut":
-                rest_by.setdefault(op, []).extend(pls)
+                rest_by.setdefault(key, []).extend(pls)
                 continue
             # marked/scored outlines of the same part decide what is a hole
             holes, rest = geometry.split_holes(pls, context=marks)
@@ -282,18 +289,32 @@ def plan_layers(parts: list[Part], settings: dict[str, PenSetting], passes: int 
                 holes = geometry.kerf_offset(holes, kerf, context=rest + marks)
             if kerf > 0:
                 rest = geometry.kerf_offset(rest, kerf, context=marks)
-            holes_by.setdefault(op, []).extend(holes)
-            rest_by.setdefault(op, []).extend(rest)
+            holes_by.setdefault(key, []).extend(holes)
+            rest_by.setdefault(key, []).extend(rest)
     layers = []
     for op in ("score", "cut"):  # scoring first, cutting last
-        holes = holes_by.get(op, [])
-        holes = geometry.spread_heat(holes) if spread else geometry.inner_first(holes)
-        pls = holes + geometry.inner_first(rest_by.get(op, []))
-        if op == "cut" and free_margin > 0:
-            # cut each part free of the sheet, last of all
-            pls += free_frames(parts, free_margin, bed)
-        if pls:
-            layers.append(Layer(op, settings[op], passes=passes, air=air, polylines=pls))
+        keys = [k for k in setting_of if k[0] == op]
+        keys.sort(key=lambda k: (k[1] is not None, k[1] or ()))   # the page's own first
+        if op == "cut" and free_margin > 0 and (op, None) not in keys:
+            keys.insert(0, (op, None))
+            setting_of[(op, None)] = settings[op]
+        for key in keys:
+            holes = holes_by.get(key, [])
+            holes = geometry.spread_heat(holes) if spread else geometry.inner_first(holes)
+            pls = holes + geometry.inner_first(rest_by.get(key, []))
+            if key == ("cut", None) and free_margin > 0:
+                # cut each part free of the sheet, last of all
+                pls += free_frames(parts, free_margin, bed)
+            if pls:
+                layers.append(Layer(op if key[1] is None else f"{op} {key[1][0]:g}/{key[1][1]:g}",
+                                    setting_of[key], passes=passes, air=air, polylines=pls))
+    if len(layers) > 15:
+        raise ValueError(f"{len(layers)} different settings in one job: the laser has 15. "
+                         "Give fewer parts their own settings.")
+    # the default cut layer (with the free frames) runs last of the cuts
+    cut_default = [l for l in layers if l.name == "cut"]
+    if cut_default and free_margin > 0:
+        layers = [l for l in layers if l.name != "cut"] + cut_default
     return layers
 
 

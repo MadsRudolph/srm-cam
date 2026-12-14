@@ -374,3 +374,75 @@ def set_node(raw: dict[str, list[Polyline]], pick, to: Point) -> dict[str, list[
 
 def open_paths(raw: dict[str, list[Polyline]]) -> int:
     return sum(1 for pls in raw.values() for pl in pls if not is_closed(pl))
+
+
+# ---------------------------------------------------------------- booleans, offset
+def _closed_rings(pls):
+    return [pl for pl in pls if is_closed(pl)]
+
+
+def to_shape(pls):
+    """Closed polylines as one shapely shape, filled even-odd (a ring in a
+    ring is a hole). Open lines are left out."""
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+    filled = None
+    for r in _closed_rings(pls):
+        p = Polygon(r).buffer(0)
+        if p.is_empty:
+            continue
+        filled = p if filled is None else filled.symmetric_difference(p)
+    if filled is None:
+        from shapely.geometry import GeometryCollection
+        return GeometryCollection()
+    return unary_union([filled])
+
+
+def rings_of(shape) -> list[Polyline]:
+    """Every ring (outlines and holes) of a shapely (multi)polygon."""
+    out = []
+    for p in getattr(shape, "geoms", [shape]):
+        if p.is_empty or p.geom_type != "Polygon":
+            continue
+        out.append([tuple(c) for c in p.exterior.coords])
+        out.extend([tuple(c) for c in r.coords] for r in p.interiors)
+    return out
+
+
+def boolean(shapes_pls: list[list[Polyline]], op: str) -> list[Polyline]:
+    """``op`` ("union", "difference", "intersection") of shapes given as
+    lists of closed polylines (bed coordinates); difference takes the rest
+    away from the first. Returns the rings of the result."""
+    geoms = [to_shape(pls) for pls in shapes_pls]
+    geoms = [g for g in geoms if not g.is_empty]
+    if not geoms:
+        return []
+    out = geoms[0]
+    for g in geoms[1:]:
+        if op == "union":
+            out = out.union(g)
+        elif op == "difference":
+            out = out.difference(g)
+        elif op == "intersection":
+            out = out.intersection(g)
+        else:
+            raise ValueError(op)
+    return rings_of(out)
+
+
+def offset(pls: list[Polyline], d: float, round_corners: bool = True) -> list[Polyline]:
+    """Lines ``d`` mm outside the shape (inside when negative). An open line
+    becomes the outline round it, ``abs(d)`` either side."""
+    from shapely.geometry import LineString
+    from shapely.ops import unary_union
+    join = "round" if round_corners else "mitre"
+    parts = []
+    shape = to_shape(pls)
+    if not shape.is_empty:
+        parts.append(shape.buffer(d, join_style=join))
+    for pl in pls:
+        if not is_closed(pl) and len(pl) >= 2 and abs(d) > 0:
+            parts.append(LineString(pl).buffer(abs(d), join_style=join))
+    if not parts:
+        return []
+    return rings_of(unary_union(parts))

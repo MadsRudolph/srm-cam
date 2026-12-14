@@ -171,26 +171,120 @@ def fill_polygons(rings) -> list:
     return list(getattr(filled, "geoms", [filled]))
 
 
+# ---------------------------------------------------------------- pictures
+BAYER8 = np.array([[0, 32, 8, 40, 2, 34, 10, 42], [48, 16, 56, 24, 50, 18, 58, 26],
+                   [12, 44, 4, 36, 14, 46, 6, 38], [60, 28, 52, 20, 62, 30, 54, 22],
+                   [3, 35, 11, 43, 1, 33, 9, 41], [51, 19, 59, 27, 49, 17, 57, 25],
+                   [15, 47, 7, 39, 13, 45, 5, 37], [63, 31, 55, 23, 61, 29, 53, 21]])
+
+
+def image_bits(gray, w_mm: float, h_mm: float, threshold: int = 128, dither: bool = False,
+               invert: bool = False, px_mm: float = UNIT_MM):
+    """A greyscale picture (rows of 0..255, 0 = black) as engraving bits
+    ``w_mm`` x ``h_mm``, one bit per ``px_mm``: dark fires. ``dither``
+    turns greys into a pattern of dots (ordered dither), else everything
+    darker than ``threshold`` is engraved solid."""
+    g = np.asarray(gray, dtype=np.float32)
+    if g.ndim != 2 or g.size == 0:
+        raise ValueError("a picture needs at least one pixel")
+    cols = max(1, round(w_mm / px_mm))
+    rows = max(1, round(h_mm / px_mm))
+    if rows * cols > MAX_PIXELS:
+        raise ValueError(f"the picture is {w_mm:.0f} x {h_mm:.0f} mm: too big for one bitmap")
+    yi = np.minimum((np.arange(rows) + 0.5) * g.shape[0] / rows, g.shape[0] - 1).astype(int)
+    xi = np.minimum((np.arange(cols) + 0.5) * g.shape[1] / cols, g.shape[1] - 1).astype(int)
+    v = g[yi][:, xi]
+    if invert:
+        v = 255 - v
+    if dither:
+        t = (BAYER8 + 0.5) * 4.0
+        tile = np.tile(t, (rows // 8 + 1, cols // 8 + 1))[:rows, :cols]
+        bits = v < tile
+    else:
+        bits = v < threshold
+    return bits.astype(np.uint8)
+
+
+def placed_image(part):
+    """(bits, x0, y0) of a picture part as it lies on the bed: its size,
+    mirroring and quarter turns applied. Raises ValueError for a picture
+    turned to an odd angle (pictures turn in quarter turns)."""
+    img = part.image
+    w, h = img["w"] * abs(part.sx), img["h"] * abs(part.sy)
+    bits = image_bits(img["gray"], w, h, int(img.get("threshold", 128)),
+                      bool(img.get("dither")), bool(img.get("invert")))
+    if part.sx < 0:
+        bits = bits[:, ::-1]
+    if part.sy < 0:
+        bits = bits[::-1, :]
+    q = round((part.rot % 360) / 90.0)
+    if abs((part.rot % 360) - 90 * q) > 1e-6:
+        raise ValueError(f"{part.name}: a picture turns in quarter turns only")
+    bits = np.rot90(bits, k=-(q % 4))            # clockwise on the bed
+    return np.ascontiguousarray(bits), part.x, part.y
+
+
+def _images(parts):
+    return [placed_image(p) for p in parts if getattr(p, "image", None)]
+
+
 def engrave_job(parts, setting, *, name: str = "engrave", air: bool = True) -> bytes | None:
-    """One raster job for every part's ``engrave`` lines, placed on the bed,
-    or None when no part has any. ``setting``: a job.PenSetting (power %,
-    speed %, ppi). The bitmap is trimmed to the box round all of them: parts
-    far apart make a big box the head sweeps across."""
+    """One raster job for every part's ``engrave`` lines and pictures, placed
+    on the bed, or None when no part has any. ``setting``: a job.PenSetting
+    (power %, speed %, ppi). The bitmap is trimmed to the box round all of
+    them: parts far apart make a big box the head sweeps across."""
     polys = []
     for p in parts:
         rings = p.placed().get("engrave", [])
         polys.extend(fill_polygons(rings))
-    if not polys:
+    pics = _images(parts)
+    if not polys and not pics:
         return None
-    bits, x0, y0 = bitmap_from_polygons(polys)
+    bits, x0, y0 = _combined(polys, pics)
     return build_raster_job(bits, x0, y0, power=setting.power, speed=setting.speed,
                             ppi=int(setting.ppi), name=name[:30], air=air)
+
+
+def _combined(polys, pics):
+    """One bitmap holding the filled shapes and the pictures."""
+    if not pics:
+        return bitmap_from_polygons(polys)
+    boxes = [(x, y, x + b.shape[1] * UNIT_MM, y + b.shape[0] * UNIT_MM) for b, x, y in pics]
+    if polys:
+        from shapely.ops import unary_union
+        boxes.append(unary_union(polys).bounds)
+    x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
+    x1, y1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
+    w = max(1, math.ceil((x1 - x0) / UNIT_MM - 1e-6))
+    h = max(1, math.ceil((y1 - y0) / UNIT_MM - 1e-6))
+    if w * h > MAX_PIXELS:
+        raise ValueError(f"the engraving is {(x1 - x0):.0f} x {(y1 - y0):.0f} mm: too big for one "
+                         f"bitmap (the laser sweeps all of it). Engrave the parts one at a time.")
+    out = np.zeros((h, w), dtype=np.uint8)
+    if polys:
+        pb, px, py = bitmap_from_polygons(polys)
+        i, j = round((py - y0) / UNIT_MM), round((px - x0) / UNIT_MM)
+        hh, ww = min(pb.shape[0], h - i), min(pb.shape[1], w - j)
+        out[i:i + hh, j:j + ww] |= pb[:hh, :ww]
+    for b, px, py in pics:
+        i, j = round((py - y0) / UNIT_MM), round((px - x0) / UNIT_MM)
+        hh, ww = min(b.shape[0], h - i), min(b.shape[1], w - j)
+        out[i:i + hh, j:j + ww] |= b[:hh, :ww]
+    return out, x0, y0
 
 
 def engrave_box(parts) -> tuple[float, float, float, float] | None:
     """(x0, y0, x1, y1) mm of the bitmap engrave_job would send, or None."""
     from shapely.ops import unary_union
     polys = [q for p in parts for q in fill_polygons(p.placed().get("engrave", []))]
-    if not polys:
+    boxes = []
+    if polys:
+        boxes.append(unary_union(polys).bounds)
+    for p in parts:
+        if getattr(p, "image", None):
+            w, h = p.size()
+            boxes.append((p.x, p.y, p.x + w, p.y + h))
+    if not boxes:
         return None
-    return unary_union(polys).bounds
+    return (min(b[0] for b in boxes), min(b[1] for b in boxes),
+            max(b[2] for b in boxes), max(b[3] for b in boxes))
