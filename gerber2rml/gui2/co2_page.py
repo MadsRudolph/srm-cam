@@ -58,8 +58,9 @@ from gerber2rml.gui2.undo import PlacementUndo, install as install_undo
 from gerber2rml.engine.gcc_spirit.job import (
     PenSetting, build_move_job, build_travel_job, point_paths)
 from gerber2rml.engine.gcc_spirit.layout import (
-    ENGRAVE, GUIDE, VECTOR_OPS, Part, arrange, frame_paths, load_gcc_parts, load_part,
-    make_job, plan_layers)
+    ENGRAVE, ETCH, GUIDE, OP_LABEL, OPS, VECTOR_OPS, Part, arrange, base_key, clear_path_ops,
+    default_etch, frame_paths, key_op, load_gcc_parts, load_part, make_job, paths_on_layer,
+    plan_layers, set_path_ops)
 from gerber2rml.engine.gcc_spirit import estimate
 from gerber2rml.engine.gcc_spirit.raster import DEFAULT_ENGRAVE, engrave_box, engrave_job
 
@@ -69,7 +70,14 @@ BED_W, BED_H = BED_MM
 # on the laser: material pushed against them starts at X ~ -0.3, Y ~ 2.8 mm.
 RULER_X, RULER_Y = 1.0, 3.5
 OP_COLOUR = {"cut": QColor(theme.DANGER), "score": QColor(theme.LIVE),
-             ENGRAVE: QColor(theme.FIXTURE), GUIDE: QColor(theme.OUTLINE)}
+             ETCH: QColor(theme.ETCH_LINE), ENGRAVE: QColor(theme.FIXTURE),
+             GUIDE: QColor(theme.OUTLINE)}
+OP_KEYS = {"cut": "1", "score": "2", ETCH: "3", ENGRAVE: "4", GUIDE: "5"}
+OP_TIP = {"cut": "Cut through the material",
+          "score": "A light line on the surface",
+          ETCH: "A line traced deeper than a score (its own power and speed)",
+          ENGRAVE: "Fill the inside (raster engraving): closed shapes only",
+          GUIDE: "Shown on the bed to place things by, never burned"}
 MODES = ["cut", "score", "colour", ENGRAVE]     # the Lines box, in its order
 SETTINGS = ("SRM-CAM", "co2-laser")
 HEAD_POLL_MS = 250
@@ -255,15 +263,31 @@ class PartItem(QGraphicsPathItem):
 
     def hoverLeaveEvent(self, e):
         self.hovered = False
+        self.page.hover_path(None, None)
         self.update()
 
+    def hoverMoveEvent(self, e):
+        self.page.hover_path(self, e.scenePos())
+        super().hoverMoveEvent(e)
+
     def mousePressEvent(self, e):
+        # pressed on the part that is already the only one selected: a click
+        # (no drag) then picks the path under the mouse (Figma's click-to-enter)
+        sel = self.page.selected()
+        self._again = (e.button() == Qt.LeftButton and sel == [self]
+                       and not (e.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier)))
+        self._press_at = e.scenePos()
         self.page.begin_drag()
         super().mousePressEvent(e)
 
     def mouseReleaseEvent(self, e):
         super().mouseReleaseEvent(e)
         self.page.end_drag()
+        if getattr(self, "_again", False):
+            d = e.scenePos() - self._press_at
+            if math.hypot(d.x(), d.y()) * (self.page.view.zoom() or 1.0) < 3:
+                self.page.drill(self, e.scenePos())
+        self._again = False
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemPositionChange:
@@ -783,7 +807,7 @@ class Co2Page(QWidget):
             pw.setRange(0, 100); pw.setDecimals(1)
             sp.setRange(0.1, 100); sp.setDecimals(1)
             ppi.setRange(1, 1000)
-            lab = QLabel(op.capitalize())
+            lab = QLabel(OP_LABEL[op])
             lab.setStyleSheet(f"color: {OP_COLOUR[op].name()}; font-weight: bold")
             og.addWidget(lab, r, 0)
             for c, w in enumerate((pw, sp, ppi), 1):
@@ -826,6 +850,46 @@ class Co2Page(QWidget):
         self.multi_sec.add_layout(al)
         col.addWidget(self.multi_sec)
 
+        # --- what the selected lines do (whole parts, or paths picked inside one)
+        self.op_sec = widgets.Section("Operation")
+        self.op_what = QLabel("")
+        self.op_what.setWordWrap(True)
+        self.op_what.setStyleSheet(f"color: {theme.TEXT_3}")
+        self.op_sec.add(self.op_what)
+        orow = QHBoxLayout()
+        orow.setSpacing(2)
+        self.op_buttons = {}
+        for op in OPS:
+            b = QToolButton()
+            b.setText(OP_LABEL[op])
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setToolTip(f"{OP_TIP[op]}  [{OP_KEYS[op]}]")
+            b.setStyleSheet(f"QToolButton:checked {{ color: {OP_COLOUR[op].name()}; "
+                            f"font-weight: bold; }}")
+            b.clicked.connect(lambda _=False, op=op: self.set_op(op))
+            orow.addWidget(b)
+            self.op_buttons[op] = b
+        orow.addStretch(1)
+        self.op_sec.add_layout(orow)
+        orow2 = QHBoxLayout()
+        self.op_same = self._tool_button("Select same layer",
+                                         "Pick every path of this part that came from the "
+                                         "same layer or colour", self.select_same_layer)
+        self.op_reset = self._tool_button("Back to the layer's own",
+                                          "Forget the operations set by hand: the paths do "
+                                          "what their layer or colour says", self.reset_ops)
+        orow2.addWidget(self.op_same)
+        orow2.addWidget(self.op_reset)
+        orow2.addStretch(1)
+        self.op_sec.add_layout(orow2)
+        self.legend = QLabel(" ".join(
+            f'<span style="color:{OP_COLOUR[op].name()}">■</span> {OP_LABEL[op]}' for op in OPS))
+        self.legend.setStyleSheet(f"color: {theme.TEXT_3}")
+        self.legend.setToolTip("What the colours on the bed mean")
+        self.op_sec.add(self.legend)
+        col.addWidget(self.op_sec)
+
         # --- nothing selected: the sheet
         self.sheet_sec = widgets.Section("Sheet")
         self.sheet_w = self._spin(10, BED_W, 600, decimals=0, tip="The material's width")
@@ -866,12 +930,13 @@ class Co2Page(QWidget):
             lab.setStyleSheet(f"color: {theme.TEXT_3}")
             pens.addWidget(lab, 0, c)
         self.pen_rows = {}
-        for r, op in enumerate(("cut", "score", ENGRAVE), 1):
+        for r, op in enumerate(("cut", "score", ETCH, ENGRAVE), 1):
             pw, sp, ppi = ExprSpin(), ExprSpin(), QSpinBox()
             pw.setRange(0, 100); pw.setDecimals(1)
             sp.setRange(0.1, 100); sp.setDecimals(1)
             ppi.setRange(1, 1000)
-            lab = QLabel(op.capitalize())
+            lab = QLabel(OP_LABEL[op])
+            lab.setToolTip(OP_TIP[op])
             lab.setStyleSheet(f"color: {OP_COLOUR[op].name()}; font-weight: bold")
             pens.addWidget(lab, r, 0)
             for c, w in enumerate((pw, sp, ppi), 1):
@@ -1043,6 +1108,8 @@ class Co2Page(QWidget):
                         ("Ctrl+A", self.select_all), ("Ctrl+S", self.save_layout),
                         ("Ctrl+Shift+O", self.open_layout)):
             self._shortcut(key, fn)
+        for op, key in OP_KEYS.items():
+            self._shortcut(key, lambda op=op: self.set_op(op))
 
     def part_menu(self, item, pos):
         """Right-click on a part: what can be done to it (and the others picked)."""
@@ -1068,7 +1135,21 @@ class Co2Page(QWidget):
             a.setCheckable(True)
             a.setChecked(n == 1 and item.part.mode == MODES[i])
             a.triggered.connect(lambda _=False, i=i: self.set_mode(i))
+        ops = m.addMenu("Operation")
+        cur = self.current_ops()
+        for op in OPS:
+            a = ops.addAction(OP_LABEL[op])
+            a.setShortcut(QKeySequence(OP_KEYS[op]))
+            a.setCheckable(True)
+            a.setChecked(cur == {op})
+            a.setToolTip(OP_TIP[op])
+            a.triggered.connect(lambda _=False, op=op: self.set_op(op))
+        ops.addSeparator()
+        ops.addAction("Back to the layer's own").triggered.connect(
+            lambda _=False: self.reset_ops())
         if n == 1:
+            m.addAction("Select same layer").triggered.connect(
+                lambda _=False: self.select_same_layer(item))
             a = m.addAction("Edit lines")
             a.setShortcut(QKeySequence("E"))
             a.triggered.connect(lambda _=False: self.edit_lines(item))
@@ -1492,6 +1573,7 @@ class Co2Page(QWidget):
         self.shape_btn.setVisible(bool(drawn))
         self.lines_btn.setEnabled(one)
         self.stencil_box.setVisible(self._stencil_item() is not None)
+        self.sync_ops()
         if len(sel) > 1:
             self.multi_label.setText(f"{len(sel)} parts selected")
         self.sel_name.setText(sel[0].part.name if one else "")
@@ -1858,7 +1940,7 @@ class Co2Page(QWidget):
             return
         self.remember()
         it.part.params = got
-        it.part.set_raw(shapes.shape_raw(got))
+        it.part.set_raw(shapes.shape_raw(got, next(iter(it.part.raw), shapes.CUT)))
         it.rebuild()
         it.setPos(it.part.x, it.part.y)
         self.on_selection()
@@ -1876,11 +1958,156 @@ class Co2Page(QWidget):
                         "Drag a corner to move it. Esc when done.")
 
     def on_edit_picks(self, tool):
+        self.sync_ops()
         n = len(tool.lines)
         if n or tool.node is not None:
             what = f"{n} line piece(s)" if n else "a corner"
             self.show_notes(f"Picked {what} of {tool.item.part.name}: Delete removes "
-                            f"{'them' if n else 'it'}, Shift+Delete the whole path. Esc: done.")
+                            f"{'them' if n else 'it'}, Shift+Delete the whole path; 1–5 set "
+                            "what the path does (Cut, Score, Engrave, Raster, Guide). Esc: done.")
+
+    # ---------- what each path does ----------
+    def op_targets(self) -> list:
+        """[(item, [(key, index), ...])]: the paths picked inside a part when
+        lines are being edited, else every path of the selected parts."""
+        tool = self.view.tool
+        if isinstance(tool, EditTool) and tool.item in self.items and tool.paths():
+            return [(tool.item, tool.paths())]
+        return [(it, [(k, i) for k, pls in it.part.raw.items() for i in range(len(pls))])
+                for it in self.selected() if not it.part.image]
+
+    def current_ops(self) -> set:
+        return {it.part.op_of(k) for it, picks in self.op_targets() for k, _ in picks}
+
+    def sync_ops(self):
+        """The Operation row shows what the picked paths do now."""
+        if not hasattr(self, "op_sec"):
+            return
+        targets = self.op_targets()
+        self.op_sec.setVisible(bool(targets))
+        if not targets:
+            return
+        cur = self.current_ops()
+        for op, b in self.op_buttons.items():
+            b.setChecked(op in cur)
+        n = sum(len(p) for _, p in targets)
+        tool = self.view.tool
+        inside = isinstance(tool, EditTool) and bool(tool.paths())
+        if inside:
+            what = f"{n} path{'s' if n != 1 else ''} of {targets[0][0].part.name}"
+        elif len(targets) == 1:
+            what = f"all {n} path{'s' if n != 1 else ''} of {targets[0][0].part.name}"
+        else:
+            what = f"every path of {len(targets)} parts"
+        mixed = " (mixed)" if len(cur) > 1 else ""
+        self.op_what.setText(f"{what}{mixed}. Click a selected part again to pick one path.")
+        can_raster = any(len(pl) > 3 and pl[0] == pl[-1]
+                         for it, picks in targets for k, i in picks
+                         for pl in [it.part.raw[k][i]])
+        self.op_buttons[ENGRAVE].setEnabled(can_raster)
+        self.op_buttons[ENGRAVE].setToolTip(
+            f"{OP_TIP[ENGRAVE]}  [4]" if can_raster else
+            "Raster fills the inside of closed shapes; these lines are open, so there is "
+            "nothing to fill. Use Cut, Score or Engrave for them.")
+        self.op_reset.setEnabled(any(key_op(k) is not None for it, picks in targets for k, _ in picks))
+
+    def set_op(self, op: str):
+        """Give the picked paths (or the selected parts' paths) operation ``op``:
+        stored on each path, one undo step."""
+        targets = self.op_targets()
+        if not targets:
+            return
+        self.remember()
+        refused = 0
+        tool = self.view.tool
+        for it, picks in targets:
+            raw, n, where = set_path_ops(it.part.raw, picks, op)
+            refused += n
+            it.part.set_raw(raw)
+            it.rebuild()
+            if isinstance(tool, EditTool) and tool.item is it:
+                tool.pick_paths(where)
+        if refused:
+            self.show_notes(f"{refused} open path(s) left as they were: Raster fills the "
+                            "inside of a closed shape, and an open line has none. Use Cut, "
+                            "Score or Engrave for open lines.", warn=True)
+        self.sync_ops()
+        self.check()
+
+    def reset_ops(self):
+        targets = self.op_targets()
+        if not targets:
+            return
+        self.remember()
+        for it, picks in targets:
+            it.part.set_raw(clear_path_ops(it.part.raw, picks))
+            it.rebuild()
+        if isinstance(self.view.tool, EditTool):
+            self.view.tool.lines, self.view.tool.node = [], None
+            self.view.tool.refresh()
+        self.sync_ops()
+        self.check()
+
+    def select_same_layer(self, item=None):
+        """Pick every path of the part that came from the same layer/colour
+        as what is picked (or as the part's first path)."""
+        tool = self.view.tool
+        if item is None:
+            item = tool.item if isinstance(tool, EditTool) else (
+                self.selected()[0] if len(self.selected()) == 1 else None)
+        if item is None or item not in self.items:
+            return
+        tool = self.view.tool
+        keys = ([k for k, _ in tool.paths()] if isinstance(tool, EditTool) and tool.item is item
+                and tool.paths() else [next(iter(item.part.raw))])
+        if not (isinstance(tool, EditTool) and tool.item is item):
+            self.edit_lines(item)
+            tool = self.view.tool
+        picks = []
+        for k in keys:
+            picks += [q for q in paths_on_layer(item.part.raw, k) if q not in picks]
+        tool.pick_paths(picks)
+
+    def drill(self, item, scene_pt):
+        """A click on the part that was already selected: pick the path under
+        the mouse on its own (lines editing starts, Esc leaves)."""
+        if self.view.tool is not None or item not in self.items:
+            return
+        q = item.mapFromScene(scene_pt)
+        tol = 6 / (self.view.zoom() or 1.0)
+        seg = shapes.nearest_segment(item.part.local_by_colour(), (q.x(), q.y()), tol)
+        if seg is None:
+            return
+        self.edit_lines(item)
+        tool = self.view.tool
+        if isinstance(tool, EditTool):
+            tool.pick_paths([seg[:2]])
+
+    def hover_path(self, item, scene_pt):
+        """Highlight the path a click would pick (on the part already selected)."""
+        mark = getattr(self, "_hover_mark", None)
+        if mark is None or not shiboken_valid(mark):
+            mark = self._hover_mark = QGraphicsPathItem()
+            pen = QPen(QColor(theme.LIVE), 0)
+            pen.setCosmetic(True)
+            pen.setWidthF(2.5)
+            mark.setPen(pen)
+            mark.setZValue(50)
+            mark.setAcceptedMouseButtons(Qt.NoButton)
+            self.scene.addItem(mark)
+        path = QPainterPath()
+        if (item is not None and self.view.tool is None and self.selected() == [item]
+                and scene_pt is not None):
+            q = item.mapFromScene(scene_pt)
+            tol = 6 / (self.view.zoom() or 1.0)
+            lines = item.part.local_by_colour()
+            seg = shapes.nearest_segment(lines, (q.x(), q.y()), tol)
+            if seg is not None:
+                pl = lines[seg[0]][seg[1]]
+                path.moveTo(item.mapToScene(QPointF(*pl[0])))
+                for pt in pl[1:]:
+                    path.lineTo(item.mapToScene(QPointF(*pt)))
+        mark.setPath(path)
 
     def edit_raw(self, item, raw: dict, remember: bool = True, keep_place: bool = True):
         """Give ``item``'s part a new drawing. The lines left stay where they
@@ -2372,8 +2599,15 @@ class Co2Page(QWidget):
         if not m:
             return
         self._syncing = True
-        for op in ("cut", "score", ENGRAVE):
-            s = m.get(op) or (DEFAULT_ENGRAVE if op == ENGRAVE else m["cut"])
+        for op in ("cut", "score", ETCH, ENGRAVE):
+            if m.get(op):
+                s = m[op]
+            elif op == ETCH:
+                sc = m.get("score") or m["cut"]
+                e = default_etch(PenSetting(float(sc["power"]), float(sc["speed"]), int(sc["ppi"])))
+                s = {"power": e.power, "speed": e.speed, "ppi": e.ppi}
+            else:
+                s = DEFAULT_ENGRAVE if op == ENGRAVE else m["cut"]
             pw, sp, ppi = self.spins[op]
             pw.setValue(s["power"]); sp.setValue(s["speed"]); ppi.setValue(int(s["ppi"]))
         self.kerf.setValue(float(m.get("kerf", 0.0)))
@@ -2417,7 +2651,7 @@ class Co2Page(QWidget):
                                  "are shown with a tick.", "Yes, tested")
         s = self.settings()
         preset = {"verified": tested, "kerf": self.kerf.value(), "spread": self.spread.isChecked()}
-        for op in ("cut", "score", ENGRAVE):
+        for op in ("cut", "score", ETCH, ENGRAVE):
             preset[op] = {"power": s[op].power, "speed": s[op].speed, "ppi": s[op].ppi}
         save_material(name.strip(), preset)
         self.mats = load_materials()
@@ -2552,9 +2786,9 @@ class Co2Page(QWidget):
                 text += f", sweeps {box[2] - box[0]:.0f} × {box[3] - box[1]:.0f} mm"
             text += "\n"
         if "cuts" in what:
-            for op in ("score", "cut"):
+            for op in VECTOR_OPS:
                 if op in ops:
-                    text += (f"{op}: power {s[op].power:g} %, speed {s[op].speed:g} %, "
+                    text += (f"{OP_LABEL[op].lower()}: power {s[op].power:g} %, speed {s[op].speed:g} %, "
                              f"{s[op].ppi} ppi\n")
             text += f"passes: {self.passes.value()}\n"
         if step == "step 1 of 2":

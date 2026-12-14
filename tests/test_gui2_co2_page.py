@@ -1012,3 +1012,106 @@ def test_a_part_with_its_own_settings(app):
     p.do_undo()
     assert p.items[1].part.pens is None
     p.close()
+
+
+# ------------------------------------------------------------ operation per path
+def click(view, scene_pt, mod=None):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    pt = view.mapFromScene(*scene_pt)
+    QTest.mouseClick(view.viewport(), Qt.LeftButton, mod or Qt.NoModifier, pt)
+
+
+def lid_part():
+    return Part("lid", {"CUT": [rect(0, 0, 60, 40), rect(10, 10, 20, 20),
+                                [(30, 30), (50, 30)]]})
+
+
+def test_click_a_selected_part_again_picks_one_path(app):
+    from gerber2rml.gui2.vcanvas.tools import EditTool
+    p = page(app)
+    p.add_parts([lid_part()])
+    it = p.items[0]
+    p.scene.clearSelection()
+    x0, y0 = it.pos().x(), it.pos().y()
+    click(p.view, (x0 + 30, y0 + 25))                        # inside: the part
+    assert p.selected() == [it] and p.view.tool is None
+    assert "all 3 paths" in p.op_what.text()
+    click(p.view, (x0 + 10, y0 + 15))                        # again, on the hole's side
+    assert isinstance(p.view.tool, EditTool)
+    assert p.view.tool.paths() == [("CUT", 1)]
+    assert "1 path of lid" in p.op_what.text()
+    p.close()
+
+
+def test_keys_set_the_operation_of_the_picked_path_and_undo(app):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    p = page(app)
+    p.add_parts([lid_part()])
+    it = p.items[0]
+    p.edit_lines(it)
+    p.view.tool.pick_paths([("CUT", 1)])
+    QTest.keyClick(p.view, Qt.Key_4)                          # Raster
+    assert it.part.raw["CUT|engrave"] == [rect(10, 10, 20, 20)]
+    assert p.view.tool.paths() == [("CUT|engrave", 0)]       # still picked where it went
+    assert p.op_buttons["engrave"].isChecked()
+    QTest.keyClick(p.view, Qt.Key_3)                          # Engrave (deeper line)
+    assert "CUT|etch" in it.part.raw and "CUT|engrave" not in it.part.raw
+    p.do_undo()
+    assert "CUT|engrave" in p.items[0].part.raw
+    p.do_undo()
+    assert set(p.items[0].part.raw) == {"CUT"}
+    p.close()
+
+
+def test_raster_is_refused_for_an_open_path(app):
+    p = page(app)
+    p.add_parts([lid_part()])
+    it = p.items[0]
+    p.edit_lines(it)
+    p.view.tool.pick_paths([("CUT", 2)])
+    assert not p.op_buttons["engrave"].isEnabled()
+    assert "open" in p.op_buttons["engrave"].toolTip()
+    p.set_op("engrave")
+    assert set(it.part.raw) == {"CUT"}
+    assert "open path" in p.notes.text()
+    p.close()
+
+
+def test_whole_parts_menu_and_same_layer(app):
+    p = page(app)
+    p.add_parts([lid_part(), square("b")])
+    p.select_all()
+    p.set_op("score")
+    assert all(set(i.part.local()) == {"score"} for i in p.items)
+    p.scene.clearSelection()
+    p.items[0].setSelected(True)
+    m = p.build_part_menu(p.items[0])
+    ops = [a for a in m.actions() if a.text() == "Operation"][0].menu()
+    score = [a for a in ops.actions() if a.text() == "Score"][0]
+    assert score.isChecked()
+    [a for a in ops.actions() if a.text().startswith("Back to")][0].trigger()
+    assert set(p.items[0].part.raw) == {"CUT"}
+    p.select_same_layer(p.items[0])
+    assert len(p.view.tool.paths()) == 3
+    p.close()
+
+
+def test_mixed_operations_send_engrave_score_cut_in_order(app, laser, tmp_path):
+    from gerber2rml.engine.gcc_spirit.layout import set_path_ops
+    p = page(app)
+    part = lid_part()
+    raw = set_path_ops(part.raw, [("CUT", 2)], "etch")[0]
+    part.set_raw(raw)
+    p.add_parts([part])
+    jobs = dict(p.build_jobs())
+    assert set(jobs) == {"cuts"}
+    names = [l.name for l in plan_layers_of(p)]
+    assert names == ["etch", "cut"]
+    p.close()
+
+
+def plan_layers_of(p):
+    from gerber2rml.engine.gcc_spirit.layout import plan_layers
+    return plan_layers([it.part for it in p.items], p.settings())

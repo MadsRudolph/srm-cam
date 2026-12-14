@@ -43,7 +43,8 @@ def part_to_dict(p: Part) -> dict:
     return {"name": p.name, "raw": {k: [[list(pt) for pt in pl] for pl in v]
                                     for k, v in p.raw.items()},
             "mode": p.mode, "x": p.x, "y": p.y, "rot": p.rot, "sx": p.sx, "sy": p.sy,
-            "params": p.params, "pens": p.pens, "tag": p.tag, "image": _image_out(p.image)}
+            "params": p.params, "pens": p.pens, "tag": p.tag, "image": _image_out(p.image),
+            "layers": p.layers}
 
 
 def part_from_dict(d: dict) -> Part:
@@ -53,7 +54,7 @@ def part_from_dict(d: dict) -> Part:
         params = dict(params, points=[tuple(p) for p in params["points"]])
     return Part(d["name"], raw, d.get("mode", "cut"), float(d.get("x", 0)), float(d.get("y", 0)),
                 float(d.get("rot", 0)), float(d.get("sx", 1)), float(d.get("sy", 1)), params,
-                d.get("pens"), d.get("tag", ""), _image_in(d.get("image")))
+                d.get("pens"), d.get("tag", ""), _image_in(d.get("image")), d.get("layers"))
 
 
 def dumps(parts: list[Part], settings: dict | None = None) -> str:

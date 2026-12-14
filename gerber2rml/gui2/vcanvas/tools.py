@@ -9,7 +9,10 @@ tool that takes an event returns True. Two tools:
 * EditTool ("Edit lines"): click a line of a part to pick it (a straight side
   is picked whole), Shift+click adds, Delete removes the picked lines,
   Shift+Delete the whole paths they are on; drag a corner to move it, or pick
-  a corner and press Delete to take it out.
+  a corner and press Delete to take it out. Double-click a line: its whole
+  path. A path the mouse is over is highlighted (what a click would pick).
+  ``paths()`` are the paths anything is picked on (the page sets their
+  operation: Cut, Score, Engrave, Raster, Guide).
 
 The page (the "host") owns the parts and the undo; a tool asks it to make
 changes. A host provides:
@@ -240,7 +243,39 @@ class EditTool(Tool):
         self.node_mark.setPen(_pen(theme.CAUTION, 1.5))
         self.node_mark.setBrush(QColor(theme.CAUTION))
         self.node_mark.setZValue(6)
+        self.hover = QGraphicsPathItem(item)
+        self.hover.setPen(_pen(theme.LIVE, 2.0))
+        self.hover.setZValue(3)
         self.refresh()
+
+    def paths(self) -> list[tuple[str, int]]:
+        """Every path (colour, index) something is picked on, in order."""
+        got = {(c, i) for c, i, _ in self.lines}
+        if self.node is not None:
+            got.add(self.node[:2])
+        return sorted(got)
+
+    def pick_paths(self, paths, add: bool = False):
+        """Pick whole paths [(colour, index), ...] (every line of each)."""
+        lines = self.item.part.local_by_colour()
+        new = []
+        for col, i in paths:
+            try:
+                pl = lines[col][i]
+            except (KeyError, IndexError):
+                continue
+            new += [(col, i, k) for k in range(len(pl) - 1)]
+        self.lines = (self.lines + [s for s in new if s not in self.lines]) if add else new
+        self.node = None
+        self.refresh()
+
+    def double_click(self, pt, e):
+        seg = shapes.nearest_segment(self.item.part.local_by_colour(), self._local(pt),
+                                     self._tol())
+        if seg is None:
+            return False
+        self.pick_paths([seg[:2]], add=bool(e.modifiers() & Qt.ShiftModifier))
+        return True
 
     # coordinates: the item's local frame is the part's local frame
     def _local(self, pt: QPointF):
@@ -324,6 +359,7 @@ class EditTool(Tool):
 
     def move(self, pt, e):
         if self._drag is None:
+            self._hover(pt)
             return False
         node, before, _moved = self._drag
         part = self.item.part
@@ -374,7 +410,16 @@ class EditTool(Tool):
         if self.item.scene() is not None:
             self.refresh()
 
+    def _hover(self, pt):
+        lines = self.item.part.local_by_colour()
+        seg = shapes.nearest_segment(lines, self._local(pt), self._tol())
+        path = QPainterPath()
+        if seg is not None:
+            pl = lines[seg[0]][seg[1]]
+            path = _path([pl])
+        self.hover.setPath(path)
+
     def finish(self):
-        for it in (self.mark, self.nodes, self.node_mark):
+        for it in (self.mark, self.nodes, self.node_mark, self.hover):
             if it.scene():
                 it.scene().removeItem(it)

@@ -14,7 +14,87 @@ SCORE_COLOURS = {"#0000ff"}
 # (raster.engrave_job), "guide" lines are drawn on the bed to place the part
 # by (a board's outline under its silkscreen) and never burned.
 ENGRAVE, GUIDE = "engrave", "guide"
-VECTOR_OPS = ("score", "cut")
+# A traced line burned deeper than a score (its own power/speed row). Called
+# "Engrave" on the page; the filled (raster) engraving keeps the id "engrave"
+# that material presets and saved layouts already use, and is called "Raster".
+ETCH = "etch"
+VECTOR_OPS = ("etch", "score", "cut")          # the order they run in
+OPS = ("cut", "score", ETCH, ENGRAVE, GUIDE)   # every operation a path can have
+OP_LABEL = {"cut": "Cut", "score": "Score", ETCH: "Engrave", ENGRAVE: "Raster",
+            GUIDE: "Guide"}
+OP_SEP = "|"            # raw key "CUT|score": the paths of layer CUT set to score by hand
+
+
+def base_key(key: str) -> str:
+    """The layer / colour a raw key came from (without a by-hand operation)."""
+    return key.split(OP_SEP, 1)[0]
+
+
+def key_op(key: str) -> str | None:
+    """The operation set by hand on the paths under this raw key, if any."""
+    if OP_SEP in key:
+        op = key.split(OP_SEP, 1)[1]
+        return op if op in OPS else None
+    return None
+
+
+def _closed(pl) -> bool:
+    return len(pl) > 3 and math.dist(pl[0], pl[-1]) < 1e-6
+
+
+def set_path_ops(raw: dict, picks, op: str) -> tuple[dict, int, list]:
+    """A new raw where the paths ``picks`` [(key, index), ...] have operation
+    ``op``, stored on the paths themselves (they move to key "layer|op", so
+    the choice survives undo, copies and saving). Raster fills, so an open
+    path cannot be rastered: those are left as they were. Returns (raw, how
+    many open paths were refused, where the picked paths are now)."""
+    if op not in OPS:
+        raise ValueError(f"unknown operation {op!r}")
+    picks = {(k, i) for k, i in picks}
+    out: dict = {}
+    refused = 0
+    moved: dict = {}
+    stay = []
+    for key, pls in raw.items():
+        for i, pl in enumerate(pls):
+            if (key, i) in picks:
+                if op == ENGRAVE and not _closed(pl):
+                    refused += 1
+                    out.setdefault(key, []).append(pl)
+                    stay.append((key, len(out[key]) - 1))
+                    continue
+                moved.setdefault(base_key(key) + OP_SEP + op, []).append(pl)
+            else:
+                out.setdefault(key, []).append(pl)
+    where = list(stay)
+    for key, pls in moved.items():
+        start = len(out.get(key, []))
+        out.setdefault(key, []).extend(pls)
+        where += [(key, start + j) for j in range(len(pls))]
+    return out, refused, where
+
+
+def paths_on_layer(raw: dict, key: str) -> list[tuple[str, int]]:
+    """Every path that came from the same layer / colour as ``key``."""
+    b = base_key(key)
+    return [(k, i) for k, pls in raw.items() if base_key(k) == b for i in range(len(pls))]
+
+
+def clear_path_ops(raw: dict, picks=None) -> dict:
+    """Paths back on their layer's own operation (all of them, or ``picks``)."""
+    picks = None if picks is None else {(k, i) for k, i in picks}
+    out: dict = {}
+    for key, pls in raw.items():
+        for i, pl in enumerate(pls):
+            back = OP_SEP in key and (picks is None or (key, i) in picks)
+            out.setdefault(base_key(key) if back else key, []).append(pl)
+    return out
+
+
+def default_etch(score: PenSetting) -> PenSetting:
+    """An untested starting point for Engrave lines when the material has
+    none: the score setting, burned more slowly."""
+    return PenSetting(score.power, max(0.1, score.speed / 2), score.ppi)
 
 
 def _cos_sin(deg: float) -> tuple[float, float]:
@@ -46,6 +126,7 @@ class Part:
     pens: dict | None = None         # this part's own settings: op -> {power, speed, ppi}
     tag: str = ""                    # what put it here ("auto-stencil", "stencil", "image")
     image: dict | None = None        # a picture to engrave (raster.image_part)
+    layers: dict | None = None       # mode "colour": layer/colour -> cut|score|engrave|ignore
     _cache: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
@@ -57,14 +138,23 @@ class Part:
         return Part(self.name, self.raw, self.mode, self.x, self.y, self.rot, self.sx, self.sy,
                     dict(self.params) if self.params else None,
                     {k: dict(v) for k, v in self.pens.items()} if self.pens else None,
-                    self.tag, dict(self.image) if self.image else None)
+                    self.tag, dict(self.image) if self.image else None,
+                    dict(self.layers) if self.layers else None)
 
     def set_raw(self, raw: dict[str, list[Polyline]]) -> None:
         self.raw = {k: v for k, v in raw.items() if v}
         self._cache.clear()
 
     def op_of(self, colour: str) -> str:
-        """What a colour's lines do in this part's mode."""
+        """What a colour's lines do in this part's mode (a path's own
+        operation, set by hand, wins: see set_path_ops)."""
+        op = key_op(colour)
+        if op is not None:
+            return op
+        colour = base_key(colour)
+        if self.mode == "colour" and self.layers and colour in self.layers:
+            op = self.layers[colour]
+            return GUIDE if op == "ignore" else op
         if colour in (ENGRAVE, GUIDE) and self.mode == "colour":
             return colour
         if colour == GUIDE:
@@ -74,7 +164,8 @@ class Part:
         return self.mode
 
     def _key(self):
-        return (self.mode, round(self.rot, 9), self.sx, self.sy, id(self.raw))
+        return (self.mode, round(self.rot, 9), self.sx, self.sy, id(self.raw),
+                tuple(sorted(self.layers.items())) if self.layers else None)
 
     def transform(self):
         """(forward, inverse): drawing coordinates -> local (scaled, turned,
@@ -142,7 +233,7 @@ class Part:
         """Take on ``other``'s drawing, transform and place (a resize or a
         turn worked out on a copy)."""
         for f in ("name", "raw", "mode", "x", "y", "rot", "sx", "sy", "params", "pens", "tag",
-                  "image"):
+                  "image", "layers"):
             setattr(self, f, getattr(other, f))
         self._cache.clear()
 
@@ -270,11 +361,11 @@ def plan_layers(parts: list[Part], settings: dict[str, PenSetting], passes: int 
     setting_of: dict[tuple, PenSetting] = {}
     for p in parts:
         placed = {op: pls for op, pls in p.placed().items() if op in VECTOR_OPS}
-        marks = placed.get("score", [])
+        marks = placed.get("score", []) + placed.get(ETCH, [])
         for op, pls in placed.items():
             own = (p.pens or {}).get(op)
             st = PenSetting(float(own["power"]), float(own["speed"]), int(own["ppi"])) \
-                if own else settings[op]
+                if own else _pen(settings, op)
             key = (op, None if not own else (st.power, st.speed, st.ppi))
             setting_of[key] = st
             if op != "cut":
@@ -292,7 +383,7 @@ def plan_layers(parts: list[Part], settings: dict[str, PenSetting], passes: int 
             holes_by.setdefault(key, []).extend(holes)
             rest_by.setdefault(key, []).extend(rest)
     layers = []
-    for op in ("score", "cut"):  # scoring first, cutting last
+    for op in VECTOR_OPS:  # engraved lines, then scoring, cutting last
         keys = [k for k in setting_of if k[0] == op]
         keys.sort(key=lambda k: (k[1] is not None, k[1] or ()))   # the page's own first
         if op == "cut" and free_margin > 0 and (op, None) not in keys:
@@ -316,6 +407,12 @@ def plan_layers(parts: list[Part], settings: dict[str, PenSetting], passes: int 
     if cut_default and free_margin > 0:
         layers = [l for l in layers if l.name != "cut"] + cut_default
     return layers
+
+
+def _pen(settings: dict, op: str) -> PenSetting:
+    if op == ETCH and ETCH not in settings:
+        return default_etch(settings["score"])
+    return settings[op]
 
 
 def free_frames(parts: list[Part], margin: float, bed=(740.0, 460.0)) -> list[Polyline]:
