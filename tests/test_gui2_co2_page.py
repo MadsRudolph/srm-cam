@@ -925,3 +925,44 @@ def test_nudge_with_arrows_when_parts_are_picked(app, laser):
     assert p.jog_timer.isActive()                             # nothing picked: the head
     p.jog_timer.stop()
     p.close()
+
+
+# ------------------------------------------------------------ second batch
+def test_select_all_align_distribute_centre(app):
+    p = page(app)
+    p.add_parts([square("a", 10), square("b", 20), square("c", 10)])
+    for it, (x, y) in zip(p.items, ((50, 50), (100, 80), (200, 60))):
+        it.setPos(x, y)
+    p.select_all()
+    assert len(p.selected()) == 3
+    p.align("top")
+    assert {it.part.y for it in p.items} == {50}
+    p.distribute("x")
+    xs = sorted((it.part.x, it.part.size()[0]) for it in p.items)
+    gaps = [b[0] - (a[0] + a[1]) for a, b in zip(xs, xs[1:])]
+    assert abs(gaps[0] - gaps[1]) < 1e-6
+    p.do_undo()
+    p.do_undo()
+    assert sorted(it.part.y for it in p.items) == [50, 60, 80]
+    p.scene.clearSelection()
+    p.items[0].setSelected(True)
+    p.centre_on_sheet()
+    c = p.items[0].part.centre()
+    assert (round(c[0], 6), round(c[1], 6)) == (300, 200)
+    p.close()
+
+
+def test_dragging_snaps_to_other_parts_and_shows_guides(app):
+    p = page(app)
+    p.snap.setCurrentIndex(0)                         # grid off: only smart snapping
+    p.add_parts([square("a", 20), square("b", 10)])
+    p.items[0].setPos(100, 100)
+    p.items[1].setPos(300, 300)
+    p.scene.clearSelection()
+    p.begin_drag()
+    p.items[1].setPos(120.4, 200)                     # close to a's right edge
+    assert p.items[1].part.x == 120
+    assert not p.guides.path().isEmpty()
+    p.end_drag()
+    assert p.guides.path().isEmpty()
+    p.close()

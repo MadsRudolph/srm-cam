@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGraphicsItem,
     QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView,
     QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QListWidget, QListWidgetItem,
-    QMenu, QPushButton,
+    QApplication, QMenu, QPushButton,
     QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
@@ -53,6 +53,7 @@ from gerber2rml.gui2.vcanvas.tools import DrawTool, EditTool
 from gerber2rml.gui2.vcanvas.view import CanvasView
 from gerber2rml.gui2.vcanvas.fields import ExprSpin
 from gerber2rml.gui2.vcanvas.handles import Handles
+from gerber2rml.gui2.vcanvas import snap
 from gerber2rml.gui2.undo import PlacementUndo, install as install_undo
 from gerber2rml.engine.gcc_spirit.job import (
     PenSetting, build_move_job, build_travel_job, point_paths)
@@ -72,6 +73,7 @@ OP_COLOUR = {"cut": QColor(theme.DANGER), "score": QColor(theme.LIVE),
 MODES = ["cut", "score", "colour", ENGRAVE]     # the Lines box, in its order
 SETTINGS = ("SRM-CAM", "co2-laser")
 HEAD_POLL_MS = 250
+SNAP_PX = 6           # how close (screen pixels) a dragged part comes before it snaps
 PANEL_W = 380          # the right-hand panel
 LABEL_W = 64           # its field labels, one width so the fields line up
 SPIN_W = 84
@@ -265,10 +267,14 @@ class PartItem(QGraphicsPathItem):
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemPositionChange:
             p: QPointF = value
-            snap = 0 if self.page._placing else self.page.snap_mm()
+            free = self.page._placing or bool(
+                QApplication.keyboardModifiers() & Qt.ControlModifier)   # Ctrl: no snapping
+            snap = 0 if free else self.page.snap_mm()
             x, y = p.x(), p.y()
             if snap > 0:
                 x, y = round(x / snap) * snap, round(y / snap) * snap
+            if not free and self.page._drag_before is not None:
+                x, y = self.page.smart_snap(self, x, y)
             w, h = self.part.size()
             x = min(max(x, 0.0), BED_W - w)
             y = min(max(y, 0.0), BED_H - h)
@@ -382,6 +388,13 @@ class Co2Page(QWidget):
         self.draw_bed()
         self.view = BedView(self.scene)
         self.handles = Handles(self, self.scene)
+        self.guides = QGraphicsPathItem()           # smart-snap lines while dragging
+        gp = QPen(QColor(theme.LIVE), 0)
+        gp.setCosmetic(True)
+        gp.setStyle(Qt.DashLine)
+        self.guides.setPen(gp)
+        self.guides.setZValue(70)
+        self.scene.addItem(self.guides)
         self.view.files_dropped.connect(self.add_files)
         self.view.point_requested.connect(self.point_here)
         self.view.move_requested.connect(lambda x, y: self.move_head(x, y))
@@ -683,8 +696,10 @@ class Co2Page(QWidget):
                                            lambda: self.pick_tool("edit"))
         row = QHBoxLayout()
         row.setSpacing(2)
-        for b in (self.rot_btn, self.mirror_h_btn, self.mirror_v_btn, self.shape_btn,
-                  self.lines_btn):
+        self.centre_btn = self._tool_button("Centre", "Put it in the middle of the sheet",
+                                            self.centre_on_sheet)
+        for b in (self.rot_btn, self.mirror_h_btn, self.mirror_v_btn, self.centre_btn,
+                  self.shape_btn, self.lines_btn):
             row.addWidget(b)
         row.addStretch(1)
         self.part_sec.add_layout(row)
@@ -738,6 +753,21 @@ class Co2Page(QWidget):
             self.multi_tools.addWidget(self._tool_button(text, tip, fn))
         self.multi_tools.addStretch(1)
         self.multi_sec.add_layout(self.multi_tools)
+        al = QHBoxLayout()
+        al.setSpacing(2)
+        al.addWidget(QLabel("Line up"))
+        for how, text, tip in (("left", "⇤", "Left edges"), ("centre", "↔", "Centres, across"),
+                               ("right", "⇥", "Right edges"), ("top", "⤒", "Top edges"),
+                               ("middle", "↕", "Middles, down"), ("bottom", "⤓", "Bottom edges")):
+            al.addWidget(self._tool_button(text, f"Line up the selected parts: {tip}",
+                                           lambda h=how: self.align(h)))
+        al.addSpacing(theme.GAP_S)
+        al.addWidget(self._tool_button("Spread ↔", "Equal gaps across (3 or more parts)",
+                                       lambda: self.distribute("x")))
+        al.addWidget(self._tool_button("Spread ↕", "Equal gaps down (3 or more parts)",
+                                       lambda: self.distribute("y")))
+        al.addStretch(1)
+        self.multi_sec.add_layout(al)
         col.addWidget(self.multi_sec)
 
         # --- nothing selected: the sheet
@@ -953,7 +983,8 @@ class Co2Page(QWidget):
         for key, fn in ((QKeySequence.Delete, self.delete), ("Ctrl+R", self.rotate),
                         ("F", self.view.fit), ("Shift+H", lambda: self.mirror("h")),
                         ("Shift+V", lambda: self.mirror("v")), ("T", lambda: self.add_text()),
-                        ("Ctrl+D", self.duplicate), ("Ctrl+O", self.open_files)):
+                        ("Ctrl+D", self.duplicate), ("Ctrl+O", self.open_files),
+                        ("Ctrl+A", self.select_all)):
             self._shortcut(key, fn)
 
     def part_menu(self, item, pos):
@@ -1007,6 +1038,50 @@ class Co2Page(QWidget):
             it.rebuild()
         self.on_selection()
         self.check()
+
+    def select_all(self):
+        for it in self.items:
+            it.setSelected(True)
+
+    def _move_to(self, pairs):
+        """Put items at exact places (no snapping), one undo step."""
+        self.remember()
+        self._placing = True
+        try:
+            for it, (x, y) in pairs:
+                it.setPos(x, y)
+        finally:
+            self._placing = False
+        self.handles.place()
+        self.check()
+
+    def _boxes(self, items):
+        return [(it.part.x, it.part.y, *it.part.size()) for it in items]
+
+    def align(self, how):
+        sel = self.selected()
+        if len(sel) < 2:
+            return
+        self._move_to(zip(sel, snap.align(self._boxes(sel), how)))
+
+    def distribute(self, axis):
+        sel = self.selected()
+        if len(sel) < 3:
+            self.show_notes("Spreading needs three or more parts.", warn=True)
+            return
+        self._move_to(zip(sel, snap.distribute(self._boxes(sel), axis)))
+
+    def centre_on_sheet(self):
+        """The selection, as one block, in the middle of the sheet."""
+        sel = self.selected()
+        if not sel:
+            return
+        boxes = self._boxes(sel)
+        x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
+        x1, y1 = max(b[0] + b[2] for b in boxes), max(b[1] + b[3] for b in boxes)
+        dx = self.sheet_w.value() / 2 - (x0 + x1) / 2
+        dy = self.sheet_h.value() / 2 - (y0 + y1) / 2
+        self._move_to([(it, (it.part.x + dx, it.part.y + dy)) for it in sel])
 
     def arrow(self, dx, dy):
         """An arrow key: nudge the selected parts, or jog the head."""
@@ -1786,7 +1861,28 @@ class Co2Page(QWidget):
     def begin_drag(self):
         self._drag_before = self.snapshot()
 
+    def smart_snap(self, item, x, y):
+        """A part dragged by hand lines up with the others' edges and centres
+        when it comes close (a few pixels); the lines it meets are drawn."""
+        w, h = item.part.size()
+        others = [(it.part.x, it.part.y, *it.part.size()) for it in self.items
+                  if it is not item and not it.isSelected()]
+        others.append((0.0, 0.0, self.sheet_w.value(), self.sheet_h.value()))
+        tol = SNAP_PX / (self.view.zoom() or 1.0)
+        nx, ny, guides = snap.snap_box((x, y, w, h), others, tol)
+        qp = QPainterPath()
+        for axis, v in guides:
+            if axis == "x":
+                qp.moveTo(v, -10)
+                qp.lineTo(v, BED_H + 10)
+            else:
+                qp.moveTo(-10, v)
+                qp.lineTo(BED_W + 10, v)
+        self.guides.setPath(qp)
+        return nx, ny
+
     def end_drag(self):
+        self.guides.setPath(QPainterPath())
         before, self._drag_before = self._drag_before, None
         if before is not None and before != self.snapshot():
             self.undo.push(before)
