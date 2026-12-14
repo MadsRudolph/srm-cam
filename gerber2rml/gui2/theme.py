@@ -108,6 +108,7 @@ HOLE = "#b98ad8"            # a drilled hole (violet: used for nothing else)
 GHOST = "#5c6874"           # the as-designed overlay, when it is not the cut
 PROBE = "#3fd0aa"           # a point the surface will be measured at
 FIXTURE = "#e0bb5c"         # brass: dowel pins and hold-down screws
+ETCH_LINE = "#d98be0"       # CO2 laser: a line engraved deeper than a score
 BED = "#12161b"             # the machine bed
 BED_EDGE = "#39424c"        # ...and its limit of travel
 GRID = "#181d23"            # the 10 mm bed grid

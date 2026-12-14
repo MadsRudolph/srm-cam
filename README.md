@@ -50,6 +50,7 @@ Step by step: [Getting started](https://madsrudolph.github.io/srm-cam/getting-st
 - **Checks** before anything is cut: fits the bed, Z reach, shorts, copper, screws.
 - **[Panels](https://madsrudolph.github.io/srm-cam/panels.html), [rework](https://madsrudolph.github.io/srm-cam/photo-and-rework.html) and [export](https://madsrudolph.github.io/srm-cam/reference.html)** to G-code (`.nc`) or RML for VPanel, in *Pro* mode.
 - **xTool F1 Ultra laser page** for solder paste stencils, solder mask and silkscreen from the same Gerbers.
+- **CO2 laser page** (Ctrl+4, or `srm-cam-co2`) for DTU's GCC LaserPro Spirit (Linux): place DXF/SVG parts on the 740 × 460 mm bed and cut or score them, engrave text, filled shapes or the board's silkscreen, and cut the loaded board's paste stencil in 7 mil mylar.
 - **KiCad plugin.** Shows the SRM-20's build area in the PCB editor, sets design rules for the way the board is made (flat mill, ball mill or laser), and sends the board to SRM-CAM.
 
 **Novice** (the default) is the automatic run. **Pro** is the same run with every control open: the stock anywhere (the probe finds its corner), every step on the rail, and export for VPanel. Click the tier chip at the top right to switch.
