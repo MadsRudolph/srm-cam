@@ -891,3 +891,37 @@ def test_deleting_a_side_says_plain_lines(app):
     p.view.tool.delete()
     assert "now plain lines" in p.notes.text()
     p.close()
+
+
+def test_right_click_menu_on_parts(app):
+    p = page(app)
+    p.add_parts([square("a"), square("b")])
+    for it in p.items:
+        it.setSelected(True)
+    m = p.build_part_menu(p.items[0])
+    names = [a.text() for a in m.actions()]
+    assert {"Duplicate", "Rotate 90°", "Mirror left-right", "Lines", "Delete"} <= set(names)
+    assert "Edit lines" not in names                       # two picked: not one part's lines
+    (lines,) = [a.menu() for a in m.actions() if a.text() == "Lines"]
+    [a for a in lines.actions() if a.text() == "Score"][0].trigger()
+    assert all(it.part.mode == "score" for it in p.items)
+    [a for a in m.actions() if a.text() == "Duplicate"][0].trigger()
+    assert len(p.items) == 4
+    p.close()
+
+
+def test_nudge_with_arrows_when_parts_are_picked(app, laser):
+    p = page(app)
+    p.refresh_head()
+    p.add_parts([square()])
+    p.items[0].setPos(50, 50)
+    p.items[0].setSelected(True)
+    p.arrow(1, 0)
+    p.arrow(0, 10)
+    assert (p.items[0].part.x, p.items[0].part.y) == (51, 60)
+    assert laser.sent == [] and not p.jog_timer.isActive()   # the head stays put
+    p.scene.clearSelection()
+    p.arrow(1, 0)
+    assert p.jog_timer.isActive()                             # nothing picked: the head
+    p.jog_timer.stop()
+    p.close()

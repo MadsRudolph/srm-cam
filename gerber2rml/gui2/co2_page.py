@@ -180,6 +180,8 @@ class PartItem(QGraphicsPathItem):
         self.children_paths = []
         self.setFlags(QGraphicsItem.ItemIsMovable | QGraphicsItem.ItemIsSelectable
                       | QGraphicsItem.ItemSendsGeometryChanges)
+        self.setAcceptHoverEvents(True)
+        self.hovered = False
         self.rebuild()
         self.setPos(part.x, part.y)
 
@@ -229,7 +231,8 @@ class PartItem(QGraphicsPathItem):
 
     def paint(self, painter, option, widget=None):
         w, h = self.part.size()
-        pen = QPen(QColor(theme.CAUTION) if self.isSelected() else Qt.transparent)
+        pen = QPen(QColor(theme.CAUTION) if self.isSelected() else
+                   QColor(theme.TEXT_3) if self.hovered else Qt.transparent)
         pen.setCosmetic(True)
         pen.setWidthF(1.5)
         pen.setStyle(Qt.DashLine)
@@ -242,6 +245,14 @@ class PartItem(QGraphicsPathItem):
             fill.setAlpha(40 if self.isSelected() else 0)
         painter.setBrush(fill)
         painter.drawRect(QRectF(0, 0, w, h))
+
+    def hoverEnterEvent(self, e):
+        self.hovered = True
+        self.update()
+
+    def hoverLeaveEvent(self, e):
+        self.hovered = False
+        self.update()
 
     def mousePressEvent(self, e):
         self.page.begin_drag()
@@ -287,9 +298,17 @@ class BedView(CanvasView):
     def dropEvent(self, e):
         self.files_dropped.emit([u.toLocalFile() for u in e.mimeData().urls()])
 
+    part_menu = Signal(object, object)       # (part item, global position)
+
     def contextMenuEvent(self, e):
         p = self.mapToScene(e.pos())
         x, y = p.x(), p.y()
+        it = self.itemAt(e.pos())
+        while it is not None and it.parentItem() is not None:
+            it = it.parentItem()
+        if isinstance(it, PartItem):
+            self.part_menu.emit(it, e.globalPos())
+            return
         if not (0 <= x <= BED_W and 0 <= y <= BED_H):
             return
         m = QMenu(self)
@@ -390,6 +409,7 @@ class Co2Page(QWidget):
         h.addLayout(left, 1)
         h.addWidget(right)
         self.view.part_double_clicked.connect(self.edit_lines)
+        self.view.part_menu.connect(self.part_menu)
         self.view.zoom_changed.connect(
             lambda z: self.zoom_label.setText(f"{z / self.view.fit_zoom() * 100:.0f} %"))
         self._build_shortcuts()
@@ -935,6 +955,58 @@ class Co2Page(QWidget):
                         ("Shift+V", lambda: self.mirror("v")), ("T", lambda: self.add_text()),
                         ("Ctrl+D", self.duplicate), ("Ctrl+O", self.open_files)):
             self._shortcut(key, fn)
+
+    def part_menu(self, item, pos):
+        """Right-click on a part: what can be done to it (and the others picked)."""
+        if not item.isSelected():
+            self.scene.clearSelection()
+            item.setSelected(True)
+        m = self.build_part_menu(item)
+        m.exec(pos)
+
+    def build_part_menu(self, item) -> QMenu:
+        m = QMenu(self)
+        n = len(self.selected())
+        for text, sc, fn in (("Duplicate", "Ctrl+D", self.duplicate),
+                             ("Rotate 90°", "Ctrl+R", self.rotate),
+                             ("Mirror left-right", "Shift+H", lambda: self.mirror("h")),
+                             ("Mirror top-bottom", "Shift+V", lambda: self.mirror("v"))):
+            a = m.addAction(text)
+            a.setShortcut(QKeySequence(sc))
+            a.triggered.connect(lambda _=False, fn=fn: fn())
+        lines = m.addMenu("Lines")
+        for i, label in enumerate(("Cut", "Score", "By colour (blue = score)", "Engrave (fill)")):
+            a = lines.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(n == 1 and item.part.mode == MODES[i])
+            a.triggered.connect(lambda _=False, i=i: self.set_mode(i))
+        if n == 1:
+            a = m.addAction("Edit lines")
+            a.setShortcut(QKeySequence("E"))
+            a.triggered.connect(lambda _=False: self.edit_lines(item))
+            if (item.part.params or {}).get("kind") in shapes.KINDS:
+                m.addAction("Edit shape…").triggered.connect(lambda _=False: self.edit_shape())
+        self.extend_part_menu(m, item)
+        m.addSeparator()
+        a = m.addAction("Delete")
+        a.setShortcut(QKeySequence.Delete)
+        a.triggered.connect(lambda _=False: self.delete())
+        return m
+
+    def extend_part_menu(self, m, item):
+        """More entries (booleans, grid copy, own settings) as they are added."""
+
+    def set_mode(self, idx):
+        """Cut / score / colour / engrave for every selected part."""
+        sel = self.selected()
+        if not sel:
+            return
+        self.remember()
+        for it in sel:
+            it.part.mode = MODES[idx]
+            it.rebuild()
+        self.on_selection()
+        self.check()
 
     def arrow(self, dx, dy):
         """An arrow key: nudge the selected parts, or jog the head."""
