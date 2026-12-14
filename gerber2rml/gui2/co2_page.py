@@ -1696,6 +1696,7 @@ class Co2Page(QWidget):
         while g.count():
             w = g.takeAt(0).widget()
             if w is not None:
+                w.hide()                    # now, not when Qt gets round to deleting it
                 w.deleteLater()
         self.layer_boxes = {}
         self.layers_box.setVisible(item is not None)
