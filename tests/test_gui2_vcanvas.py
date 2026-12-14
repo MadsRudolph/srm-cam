@@ -66,3 +66,28 @@ def test_resize_box_corner_edge_keep_and_centre():
 def test_turn_angle_clockwise_and_snapped():
     assert handles.turn_angle((0, 0), (10, 0), (0, 10)) == 90        # y down: clockwise
     assert handles.turn_angle((0, 0), (10, 0), (10, 2.5), snap=True) == 15
+
+
+# ------------------------------------------------------------ snapping, aligning
+from gerber2rml.gui2.vcanvas import snap  # noqa: E402
+
+
+def test_snap_box_to_edges_and_centres():
+    others = [(100, 100, 50, 20)]
+    x, y, g = snap.snap_box((151.5, 300, 10, 10), others, 2)     # left edge to their right
+    assert (x, y) == (150, 300) and g == [("x", 150)]
+    x, y, g = snap.snap_box((119, 104, 10, 10), others, 2)      # centres line up
+    assert (x, y) == (120, 105) and ("x", 125) in g and ("y", 110) in g
+    x, y, g = snap.snap_box((300, 300, 10, 10), others, 2)
+    assert (x, y, g) == (300, 300, [])
+
+
+def test_align_and_distribute():
+    boxes = [(0, 0, 10, 10), (30, 5, 20, 10), (100, 50, 10, 30)]
+    assert [p[0] for p in snap.align(boxes, "left")] == [0, 0, 0]
+    assert [p[0] for p in snap.align(boxes, "right")] == [100, 90, 100]
+    assert [p[1] for p in snap.align(boxes, "middle")] == [35, 35, 25]
+    assert snap.align(boxes, "left", to=(5, 0, 600, 400))[0] == (5, 0)
+    xs = [p[0] for p in snap.distribute(boxes, "x")]
+    # gaps equal: 0..10, gap, then 20 wide, gap, then 100..110
+    assert xs[0] == 0 and xs[2] == 100 and abs((xs[1] - 10) - (100 - xs[1] - 20)) < 1e-9
