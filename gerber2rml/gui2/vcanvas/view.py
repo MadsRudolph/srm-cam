@@ -15,7 +15,7 @@ Units are the scene's (mm on the lasers).
 from __future__ import annotations
 
 from PySide6.QtCore import QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QColor, QPainter, QTransform
 from PySide6.QtWidgets import QFrame, QGraphicsView
 
 from gerber2rml.gui2 import theme
@@ -46,7 +46,10 @@ class CanvasView(QGraphicsView):
     def fit(self):
         """The whole of ``home`` in view; it stays fitted as the window resizes."""
         self.fit_mode = True
-        self.fitInView(self.home, Qt.KeepAspectRatio)
+        # exactly fit_zoom (fitInView leaves a margin, so it read 99 %)
+        z = self.fit_zoom()
+        self.setTransform(QTransform.fromScale(z, z))
+        self.centerOn(self.home.center())
         self.zoom_changed.emit(self.zoom())
 
     def fit_zoom(self) -> float:

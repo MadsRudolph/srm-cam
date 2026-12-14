@@ -902,7 +902,8 @@ def test_right_click_menu_on_parts(app):
     names = [a.text() for a in m.actions()]
     assert {"Duplicate", "Rotate 90°", "Mirror left-right", "Lines", "Delete"} <= set(names)
     assert "Edit lines" not in names                       # two picked: not one part's lines
-    (lines,) = [a.menu() for a in m.actions() if a.text() == "Lines"]
+    acts = m.actions()    # keep the actions: PySide6 6.11.1 drops a.menu() with them
+    (lines,) = [a.menu() for a in acts if a.text() == "Lines"]
     [a for a in lines.actions() if a.text() == "Score"][0].trigger()
     assert all(it.part.mode == "score" for it in p.items)
     [a for a in m.actions() if a.text() == "Duplicate"][0].trigger()
@@ -1088,7 +1089,8 @@ def test_whole_parts_menu_and_same_layer(app):
     p.scene.clearSelection()
     p.items[0].setSelected(True)
     m = p.build_part_menu(p.items[0])
-    ops = [a for a in m.actions() if a.text() == "Operation"][0].menu()
+    acts = m.actions()    # keep the actions: PySide6 6.11.1 drops a.menu() with them
+    ops = [a for a in acts if a.text() == "Operation"][0].menu()
     score = [a for a in ops.actions() if a.text() == "Score"][0]
     assert score.isChecked()
     [a for a in ops.actions() if a.text().startswith("Back to")][0].trigger()
