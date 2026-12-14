@@ -1306,3 +1306,18 @@ def test_cut_order_numbers_holes_before_outlines(app):
     p.order_btn.click()
     assert p._order_items == []
     p.close()
+
+
+def test_stencil_frame_and_outline_from_the_panel(app, laser):
+    p = page(app, board=lambda: (WROOM, "wroom"))
+    it = p.items[0]
+    p.scene.clearSelection()
+    it.setSelected(True)
+    p.frame_mm.setValue(10)
+    assert [round(v, 2) for v in it.part.size()] == [60, 56]
+    assert len(it.part.raw["#ff0000"]) == 47 + 5
+    p.outline_kind.setCurrentIndex(1)
+    assert "guide" in it.part.raw and it.part.params["frame_mm"] == 10
+    p.pins.setChecked(False)
+    assert len(it.part.raw["#ff0000"]) == 47 + 1
+    p.close()

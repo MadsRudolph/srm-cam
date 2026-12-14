@@ -144,3 +144,25 @@ def test_shrunk_openings():
     gone, notes = stencil_part(WROOM, shrink_mm=5)
     assert CUT not in gone.raw or not gone.raw[CUT]
     assert "shrank away" in notes[-1]
+
+
+def test_stencil_frame_pins_and_outline_as_guide():
+    from gerber2rml.engine.gcc_spirit.layout import GUIDE
+    part, notes = stencil_part(WROOM, frame_mm=10, outline="guide")
+    assert GUIDE in part.raw and MARK not in part.raw
+    assert len(part.raw[CUT]) == 47 + 4 + 1                    # openings, pins, frame
+    w, h = part.size()
+    assert (round(w, 2), round(h, 2)) == (60, 56)              # 10 mm all round
+    assert any("frame 10 mm" in n and "pin holes" in n for n in notes)
+    assert part.params["frame_mm"] == 10 and part.params["outline"] == "guide"
+    part, _ = stencil_part(WROOM, frame_mm=3, pins=True)       # no room for pins
+    assert len(part.raw[CUT]) == 47 + 1
+
+
+def test_stencil_checks_small_openings_and_thin_webs():
+    from shapely.geometry import box
+    from gerber2rml.engine.gcc_spirit.board import stencil_checks
+    got = stencil_checks([box(0, 0, 0.2, 1), box(0.3, 0, 1.3, 1), box(5, 5, 6, 6)])
+    assert any("narrower than 0.3 mm" in g for g in got)
+    assert any("under 0.2 mm" in g and "0.10 mm" in g for g in got)
+    assert stencil_checks([box(0, 0, 1, 1), box(2, 0, 3, 1)]) == []

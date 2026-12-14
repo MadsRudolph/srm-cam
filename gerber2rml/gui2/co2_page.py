@@ -885,6 +885,29 @@ class Co2Page(QWidget):
         sh_row.addWidget(self.shrink_kind, 1)
         sh_row.addWidget(self.shrink_val)
         sv.addRow(self._label("Openings"), sh_row)
+        self.frame_mm = self._spin(0, 40, 0, " mm", 1)
+        self.frame_mm.setSpecialValueText("none")
+        self.frame_mm.setToolTip("Cut the stencil out of the sheet with a frame this much "
+                                 "bigger than the board (none: cut nothing round it)")
+        self.pins = QCheckBox("Pin holes")
+        self.pins.setChecked(True)
+        self.pins.setToolTip("3 mm holes in the frame's corners: drill the same pattern in a "
+                             "jig board and pin stencil and board together")
+        fr_row = QHBoxLayout()
+        fr_row.setSpacing(theme.GAP_XS)
+        fr_row.addWidget(self.frame_mm)
+        fr_row.addWidget(self.pins)
+        fr_row.addStretch(1)
+        sv.addRow(self._label("Frame"), fr_row)
+        self.outline_kind = QComboBox()
+        self.outline_kind.addItems(["Scored on the foil", "Only shown (guide)"])
+        self.outline_kind.setToolTip("The board's outline: a light line on the foil to line "
+                                     "it up by, or only on the screen")
+        sv.addRow(self._label("Outline"), self.outline_kind)
+        for w in (self.frame_mm, self.pins, self.outline_kind):
+            sig = getattr(w, "valueChanged", None) or getattr(w, "currentIndexChanged", None) \
+                or w.toggled
+            sig.connect(self.on_shrink_edit)
         self.stencil_unlock = QCheckBox("Let me resize it")
         self.stencil_unlock.setToolTip("A stencil is the board's size so its holes land on "
                                        "the pads. Resized, they no longer will.")
@@ -1942,7 +1965,7 @@ class Co2Page(QWidget):
             else:
                 nm = f"{bname} stencil" if bname else None
             part, n = stencil_part(folder, side=side, name=name or nm, shrink_pct=pct,
-                                   shrink_mm=mm)
+                                   shrink_mm=mm, **self.stencil_opts())
             parts.append(part)
             notes += n
         return parts, notes
@@ -1996,7 +2019,7 @@ class Co2Page(QWidget):
             name = name.replace(f" {prm['side']} ", f" {side} ")
         try:
             new, notes = stencil_part(prm["folder"], side=side, name=name, shrink_pct=pct,
-                                      shrink_mm=mm)
+                                      shrink_mm=mm, **self.stencil_opts())
         except (StencilError, ValueError, OSError) as e:
             self.show_notes(str(e), warn=True)
             return
@@ -2019,6 +2042,11 @@ class Co2Page(QWidget):
             return
         other = "top" if it.part.params["side"] == "bottom" else "bottom"
         self.add_board_stencil(other)
+
+    def stencil_opts(self) -> dict:
+        """The panel's frame, pin holes and outline for a stencil."""
+        return {"frame_mm": self.frame_mm.value(), "pins": self.pins.isChecked(),
+                "outline": "guide" if self.outline_kind.currentIndex() == 1 else "mark"}
 
     def on_shrink_edit(self, *_):
         if self._syncing:
@@ -2152,6 +2180,10 @@ class Co2Page(QWidget):
                 self.shrink_val.setSuffix(" %" if pct else " mm")
                 self.shrink_val.setEnabled(bool(pct or mm))
                 self.stencil_unlock.setChecked(bool(prm.get("unlocked")))
+                self.frame_mm.setValue(float(prm.get("frame_mm", 0)))
+                self.pins.setChecked(bool(prm.get("pins", True)))
+                self.pins.setEnabled(self.frame_mm.value() > 0)
+                self.outline_kind.setCurrentIndex(1 if prm.get("outline") == "guide" else 0)
         finally:
             self._syncing = False
 
