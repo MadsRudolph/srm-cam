@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGraphicsItem,
     QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView,
     QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QListWidget, QListWidgetItem,
-    QApplication, QMenu, QPushButton,
+    QApplication, QMenu, QMessageBox, QPushButton,
     QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
@@ -59,8 +59,8 @@ from gerber2rml.engine.gcc_spirit.job import (
     PenSetting, build_move_job, build_travel_job, point_paths)
 from gerber2rml.engine.gcc_spirit.layout import (
     ENGRAVE, ETCH, GUIDE, OP_LABEL, OPS, VECTOR_OPS, Part, arrange, base_key, clear_path_ops,
-    default_etch, frame_paths, key_op, load_gcc_parts, load_part, make_job, paths_on_layer,
-    plan_layers, set_path_ops)
+    default_etch, frame_paths, import_part, key_op, open_raster_to_lines, load_gcc_parts, load_part, make_job,
+    paths_on_layer, plan_layers, set_path_ops, split_part)
 from gerber2rml.engine.gcc_spirit import estimate
 from gerber2rml.engine.gcc_spirit.raster import DEFAULT_ENGRAVE, engrave_box, engrave_job
 
@@ -181,6 +181,47 @@ def text_part(text: str, height_mm: float) -> Part | None:
     if not rings:
         return None
     return Part(text[:30], {ENGRAVE: rings}, mode=ENGRAVE)
+
+
+def text_rings(text: str, size: float, family: str = "", bold: bool = False):
+    """SVG text as outlines for the importer: (rings with the baseline's
+    start at (0, 0), in the units of ``size``; how far the text runs)."""
+    from PySide6.QtGui import QFont, QFontMetricsF, QTransform
+    fam = (family.split(",")[0].strip(" '\"") if family else "") or "Sans Serif"
+    font = QFont(fam)
+    font.setPixelSize(100)
+    font.setBold(bold)
+    path = QPainterPath()
+    path.addText(0, 0, font, text)
+    k = size / 100.0
+    rings = []
+    for poly in path.toSubpathPolygons(QTransform.fromScale(k, k)):
+        pts = [(q.x(), q.y()) for q in poly]
+        if len(pts) < 3:
+            continue
+        if pts[0] != pts[-1]:
+            pts.append(pts[0])
+        rings.append(pts)
+    return rings, QFontMetricsF(font).horizontalAdvance(text) * k
+
+
+def ask_unitless(parent, name: str) -> str | None:
+    """A DXF that does not say its units: millimetres or inches? (None: cancel)."""
+    box = QMessageBox(parent)
+    box.setWindowTitle("Which units?")
+    box.setText(f"{name} does not say what its units are.")
+    box.setInformativeText("Was it drawn in millimetres or in inches? The answer is "
+                           "remembered for the next drawing without units (you can still fix "
+                           "a part's size with ×25.4 / ÷25.4 in its panel).")
+    mm = box.addButton("Millimetres", QMessageBox.AcceptRole)
+    inch = box.addButton("Inches", QMessageBox.AcceptRole)
+    box.addButton(QMessageBox.Cancel)
+    box.exec()
+    return "mm" if box.clickedButton() is mm else "inches" if box.clickedButton() is inch else None
+
+
+RECENT_MAX = 8
+LAYER_CHOICES = ("cut", "score", ETCH, ENGRAVE, GUIDE)   # the Layers table's boxes
 
 
 # ---------------------------------------------------------------- the bed
@@ -580,6 +621,8 @@ class Co2Page(QWidget):
             if sc:
                 a.setShortcut(QKeySequence(sc))
             a.triggered.connect(lambda _=False, fn=fn: fn())
+        self.recent_menu = lm.addMenu("Open recent")
+        self.recent_menu.aboutToShow.connect(self.fill_recent)
         self.layout_btn = self._tool_button(
             "Layout", "Save the whole bed (parts, places, settings) as a file, or open one "
             "(Ctrl+S, Ctrl+Shift+O). The bed is also kept as you go and offered back after a "
@@ -787,6 +830,30 @@ class Co2Page(QWidget):
         self.shrink_kind.currentIndexChanged.connect(self.on_shrink_edit)
         self.shrink_val.valueChanged.connect(self.on_shrink_edit)
         self.part_sec.add(self.stencil_box)
+        # an imported drawing: the wrong units fixed in one click
+        self.units_box = QWidget()
+        ub = QHBoxLayout(self.units_box)
+        ub.setContentsMargins(0, 0, 0, 0)
+        ub.setSpacing(2)
+        lab = self._label("Units")
+        ub.addWidget(lab)
+        self.inch_btn = self._tool_button("×25.4 (it was inches)",
+                                          "The drawing came in 25.4 times too small: it was "
+                                          "drawn in inches. Makes it 25.4 times bigger.",
+                                          lambda: self.scale_units(25.4))
+        self.mm_btn = self._tool_button("÷25.4", "The drawing came in 25.4 times too big",
+                                        lambda: self.scale_units(1 / 25.4))
+        ub.addWidget(self.inch_btn)
+        ub.addWidget(self.mm_btn)
+        ub.addStretch(1)
+        self.part_sec.add(self.units_box)
+        # several layers / colours: what each one does
+        self.layers_box = QWidget()
+        self.layers_grid = QGridLayout(self.layers_box)
+        self.layers_grid.setContentsMargins(0, 0, 0, 0)
+        self.layers_grid.setHorizontalSpacing(theme.GAP_S)
+        self.layers_grid.setVerticalSpacing(2)
+        self.part_sec.add(self.layers_box)
         # its own power and speed
         self.own_fold = widgets.Disclosure("This part's own power and speed")
         self.own_on = QCheckBox("Use its own (not the material's)")
@@ -1147,6 +1214,9 @@ class Co2Page(QWidget):
         ops.addSeparator()
         ops.addAction("Back to the layer's own").triggered.connect(
             lambda _=False: self.reset_ops())
+        if n == 1 and not item.part.image and self._splittable(item.part):
+            m.addAction("Split into separate parts").triggered.connect(
+                lambda _=False: self.split(item))
         if n == 1:
             m.addAction("Select same layer").triggered.connect(
                 lambda _=False: self.select_same_layer(item))
@@ -1334,17 +1404,30 @@ class Co2Page(QWidget):
     def open_files(self):
         files, _ = QFileDialog.getOpenFileNames(
             self, "Add parts", str(Path.home()), "Drawings and saved jobs (*.dxf *.svg *.gcc)")
+        if not files:
+            return
         self.add_files(files)
 
     def add_files(self, files):
         self.remember()
-        errors, new, kept = [], [], []
+        errors, new, kept, said = [], [], [], []
         for fn in files:
             try:
                 if Path(fn).suffix.lower() == ".gcc":
                     kept.extend(load_gcc_parts(Path(fn)))  # keep their bed positions
+                elif str(fn).lower().endswith(".co2.json"):
+                    self.open_layout(fn)
+                    continue
                 else:
-                    new.append(load_part(Path(fn)))
+                    part, imp = import_part(Path(fn), unitless_mm=self.unitless_mm(Path(fn)),
+                                            text_rings=text_rings,
+                                            remembered=self.layer_memory())
+                    if imp is not None and imp.unitless:
+                        said.append(f"{Path(fn).name}: no units in the file, read as "
+                                    f"{self._unitless_word()}")
+                    new.append(part)
+                    said.append(imp.summary(Path(fn).name))
+                self.add_recent(fn)
             except Exception as e:  # noqa: BLE001 - show any import problem to the user
                 errors.append(f"{Path(fn).name}: {e}")
         for p in kept:
@@ -1354,8 +1437,169 @@ class Co2Page(QWidget):
             self.scene.clearSelection()
             self.items[-1].setSelected(True)
         if errors:
-            self.show_notes("Could not import:\n" + "\n".join(errors), warn=True)
+            self.show_notes("Could not import:\n" + "\n".join(errors + said), warn=True)
+        elif said:
+            self.show_notes("\n".join(said))
         self.check()
+
+    # ---------- importing drawings ----------
+    def _unitless_word(self) -> str:
+        return "inches" if QSettings(*SETTINGS).value("unitless", "") == "inches" else "mm"
+
+    def unitless_mm(self, path: Path) -> float:
+        """What one unit of a DXF without units is: asked once, then remembered."""
+        if path.suffix.lower() != ".dxf":
+            return 1.0
+        cfg = QSettings(*SETTINGS)
+        got = cfg.value("unitless", "")
+        if got not in ("mm", "inches"):
+            from gerber2rml.engine import dxf_traces as dt
+            try:
+                secs = dt._sections(path.read_text(errors="replace"))
+                code = dt._header_units(secs.get("HEADER", []))
+            except Exception:  # noqa: BLE001 - the importer says what is wrong
+                return 1.0
+            if code != 0:
+                return 1.0
+            got = ask_unitless(self, path.name)
+            if got is None:
+                got = "mm"
+            else:
+                cfg.setValue("unitless", got)
+                cfg.sync()
+        return 25.4 if got == "inches" else 1.0
+
+    def layer_memory(self) -> dict:
+        try:
+            got = json.loads(QSettings(*SETTINGS).value("layer_ops", "") or "{}")
+        except (TypeError, ValueError):
+            got = {}
+        return got if isinstance(got, dict) else {}
+
+    def remember_layer(self, name: str, op: str):
+        mem = self.layer_memory()
+        mem[name] = "ignore" if op == GUIDE else op
+        cfg = QSettings(*SETTINGS)
+        cfg.setValue("layer_ops", json.dumps(mem))
+        cfg.sync()
+
+    def fill_layers(self, item):
+        """The Layers table: one row per layer / colour of the selected part."""
+        g = self.layers_grid
+        while g.count():
+            w = g.takeAt(0).widget()
+            if w is not None:
+                w.deleteLater()
+        self.layer_boxes = {}
+        self.layers_box.setVisible(item is not None)
+        if item is None:
+            return
+        part = item.part
+        head = QLabel("Layers / colours: what each one does")
+        head.setStyleSheet(f"color: {theme.TEXT_3}")
+        g.addWidget(head, 0, 0, 1, 3)
+        counts: dict = {}
+        for k, pls in part.raw.items():
+            counts[base_key(k)] = counts.get(base_key(k), 0) + len(pls)
+        for r, name in enumerate(sorted(counts), 1):
+            op = part.op_of(name)
+            dot = QLabel("■")
+            dot.setStyleSheet(f"color: {OP_COLOUR[op].name()}")
+            g.addWidget(dot, r, 0)
+            short = name if len(name) <= 18 else name[:16] + "…"
+            lab = QLabel(f"{short}  ({counts[name]})")
+            lab.setToolTip(name)
+            g.addWidget(lab, r, 1)
+            box = QComboBox()
+            for o in LAYER_CHOICES:
+                box.addItem("Ignore" if o == GUIDE else OP_LABEL[o], o)
+            box.setCurrentIndex(LAYER_CHOICES.index(op) if op in LAYER_CHOICES else 0)
+            box.currentIndexChanged.connect(
+                lambda _i, name=name, box=box, it=item: self.on_layer_op(it, name,
+                                                                         box.currentData()))
+            g.addWidget(box, r, 2)
+            self.layer_boxes[name] = box
+
+    def on_layer_op(self, item, name: str, op: str):
+        if self._syncing or item not in self.items:
+            return
+        self.remember()
+        part = item.part
+        part.layers = dict(part.layers or {}, **{name: op})
+        part.mode = "colour"
+        part._cache.clear()
+        n = open_raster_to_lines(part)
+        if n:
+            self.show_notes(f"{n} open line(s) on {name} have no inside to fill: they are "
+                            "engraved as lines instead.")
+        self.remember_layer(name, op)
+        item.rebuild()
+        self.check()
+        QTimer.singleShot(0, self.on_selection)    # the row's dot, after the box's signal
+
+    def scale_units(self, k: float):
+        sel = self.selected()
+        if len(sel) != 1:
+            return
+        it = sel[0]
+        self.remember()
+        q = it.part.copy()
+        q.sx *= k
+        q.sy *= k
+        self.apply_part(it, q)
+        w, h = it.part.size()
+        self.show_notes(f"{it.part.name} is now {w:.1f} × {h:.1f} mm.")
+
+    @staticmethod
+    def _splittable(part) -> bool:
+        from gerber2rml.engine.gcc_spirit import importer
+        try:
+            return len(importer.split(part.raw)) > 1
+        except Exception:  # noqa: BLE001 - an odd drawing just isn't offered the split
+            return False
+
+    def split(self, item):
+        """Split into separate parts: each outline with what is inside it."""
+        if item not in self.items:
+            return
+        parts = split_part(item.part)
+        if len(parts) < 2:
+            self.show_notes("Nothing to split: it is one outline.", warn=True)
+            return
+        self.remember()
+        self.set_tool(None)
+        self.scene.removeItem(item)
+        self.items.remove(item)
+        self.scene.clearSelection()
+        for q in parts:
+            it = self._add_item(q)
+        for it in self.items[-len(parts):]:
+            it.setSelected(True)
+        self.show_notes(f"Split into {len(parts)} parts.")
+        self.check()
+
+    def recent(self) -> list[str]:
+        got = QSettings(*SETTINGS).value("recent", []) or []
+        return [str(f) for f in (got if isinstance(got, list) else [got])]
+
+    def add_recent(self, fn):
+        fn = str(Path(fn))
+        lst = [fn] + [f for f in self.recent() if f != fn]
+        cfg = QSettings(*SETTINGS)
+        cfg.setValue("recent", lst[:RECENT_MAX])
+        cfg.sync()
+
+    def fill_recent(self):
+        self.recent_menu.clear()
+        files = [f for f in self.recent() if Path(f).exists()]
+        if not files:
+            a = self.recent_menu.addAction("(nothing yet)")
+            a.setEnabled(False)
+            return
+        for f in files:
+            a = self.recent_menu.addAction(Path(f).name)
+            a.setToolTip(f)
+            a.triggered.connect(lambda _=False, f=f: self.add_files([f]))
 
     def add_parts(self, new: list[Part], remember: bool = True):
         """New parts go just below what is already on the bed, lined up with
@@ -1573,6 +1817,9 @@ class Co2Page(QWidget):
         self.shape_btn.setVisible(bool(drawn))
         self.lines_btn.setEnabled(one)
         self.stencil_box.setVisible(self._stencil_item() is not None)
+        imported = one and sel[0].part.tag == "import"
+        self.units_box.setVisible(imported)
+        self.fill_layers(sel[0] if one and sel[0].part.layers else None)
         self.sync_ops()
         if len(sel) > 1:
             self.multi_label.setText(f"{len(sel)} parts selected")
@@ -2226,6 +2473,7 @@ class Co2Page(QWidget):
                                  "Pick a .co2.json file saved from this page.")
             return False
         self.set_parts(parts, st)
+        self.add_recent(fn)
         self.show_notes(f"Opened {Path(fn).name}: {len(parts)} part(s).")
         return True
 

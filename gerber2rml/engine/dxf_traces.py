@@ -264,7 +264,11 @@ def _pieces(ents, blocks, unsupported, depth=0, xf=None):
             sweep = (t1 - t0) % (2 * math.pi) or 2 * math.pi
             sign = -1.0 if e.num(230, 1.0) < 0 else 1.0
             nx, ny = -my * ratio * sign, mx * ratio * sign
-            n = max(16, int(64 * sweep / (2 * math.pi)))
+            # as fine as an arc of the long radius (smooth edges on big ellipses)
+            big = math.hypot(mx, my)
+            step = (2 * math.acos(max(-1.0, 1 - ARC_TOL_MM / big))
+                    if big > ARC_TOL_MM else math.pi / 8)
+            n = max(16, int(64 * sweep / (2 * math.pi)), int(math.ceil(sweep / step)))
             pts = [xf((cx + mx * math.cos(t) + nx * math.sin(t),
                        cy + my * math.cos(t) + ny * math.sin(t)))
                    for t in (t0 + sweep * i / n for i in range(n + 1))]
@@ -312,7 +316,11 @@ def _pieces(ents, blocks, unsupported, depth=0, xf=None):
             ctrl = list(zip((float(v) for v in e.all(10)), (float(v) for v in e.all(20))))
             fit = list(zip((float(v) for v in e.all(11)), (float(v) for v in e.all(21))))
             if ctrl:
-                pts = _bspline(degree, knots, ctrl, weights, max(32, 16 * len(ctrl)))
+                # one point per 0.2 mm of the control polygon at least: a long
+                # spline is as smooth as a short one (capped for huge drawings)
+                span = sum(math.dist(a, b) for a, b in zip(ctrl, ctrl[1:]))
+                n_out = min(20000, max(32, 16 * len(ctrl), int(span / 0.2)))
+                pts = _bspline(degree, knots, ctrl, weights, n_out)
             else:
                 pts = fit
             if len(pts) < 2:

@@ -290,14 +290,67 @@ class Part:
 
 
 def load_part(path: Path) -> Part:
-    raw = geometry.load(Path(path))
-    raw = {k: v for k, v in raw.items() if v}
-    if not raw:
-        raise ValueError(f"{Path(path).name}: no lines found")
-    p = Part(Path(path).stem, raw)
-    if p.has_blue:
+    return import_part(path)[0]
+
+
+def import_part(path: Path, unitless_mm: float = 1.0, text_rings=None,
+                remembered: dict | None = None):
+    """(Part, importer.Imported) for an SVG or DXF: cleaned up (loose lines
+    joined, repeats dropped), each layer / colour given an operation from
+    ``remembered`` (name -> op), its name or its colour. Raises ValueError."""
+    from gerber2rml.engine.gcc_spirit import importer
+    imp = importer.read(Path(path), unitless_mm=unitless_mm, text_rings=text_rings)
+    p = Part(Path(path).stem, imp.raw, tag="import")
+    ops = {k: importer.default_op(k, v, remembered, stroked=k in imp.stroked)
+           for k, v in imp.raw.items()}
+    if len(ops) > 1 or set(ops.values()) != {"cut"}:
         p.mode = "colour"
-    return p
+        p.layers = {k: (GUIDE if op == "ignore" else op) for k, op in ops.items()}
+    n = open_raster_to_lines(p)
+    if n:
+        imp.fixes.append(f"{n} open line(s) on a raster layer engraved as lines")
+    return p, imp
+
+
+def open_raster_to_lines(part: Part) -> int:
+    """Open paths whose operation is Raster have no inside to fill: they are
+    set to Engrave (a traced line) instead, so they are not lost. Returns
+    how many."""
+    picks = [(k, i) for k, pls in part.raw.items() if part.op_of(k) == ENGRAVE
+             for i, pl in enumerate(pls) if not _closed(pl)]
+    if picks:
+        part.set_raw(set_path_ops(part.raw, picks, ETCH)[0])
+    return len(picks)
+
+
+def scale_about_place(part: Part, k: float) -> None:
+    """Scale the whole part by ``k`` (inches -> mm: 25.4), its top-left
+    corner staying where it is."""
+    part.sx *= k
+    part.sy *= k
+
+
+def split_part(part: Part) -> list[Part]:
+    """The part as separate parts: each outermost closed outline with what
+    is inside it (importer.split). Each new part keeps the part's turn,
+    scale, mode, layers and settings, and its lines stay where they were."""
+    from gerber2rml.engine.gcc_spirit import importer
+    groups = importer.split(part.raw)
+    if len(groups) < 2:
+        return [part]
+    fwd, _ = part.transform()
+    out = []
+    for n, raw in enumerate(groups, 1):
+        q = part.copy()
+        q.name = f"{part.name} {n}"
+        q.params = None
+        q.set_raw(raw)
+        fq, _ = q.transform()
+        r0 = next(iter(raw.values()))[0][0]
+        a, b = fwd(r0), fq(r0)
+        q.x, q.y = part.x + a[0] - b[0], part.y + a[1] - b[1]
+        out.append(q)
+    return out
 
 
 def arrange(parts: list[Part], width: float, height: float, gap: float = 3.0,

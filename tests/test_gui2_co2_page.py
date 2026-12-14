@@ -1115,3 +1115,77 @@ def test_mixed_operations_send_engrave_score_cut_in_order(app, laser, tmp_path):
 def plan_layers_of(p):
     from gerber2rml.engine.gcc_spirit.layout import plan_layers
     return plan_layers([it.part for it in p.items], p.settings())
+
+
+# ------------------------------------------------------------ importing drawings
+IMP = Path(__file__).parent / "fixtures" / "co2_import"
+
+
+def test_import_says_size_and_fixes(app):
+    p = page(app)
+    p.add_files([str(IMP / "loose_rect_mm.dxf"), str(IMP / "shapes_mm.svg")])
+    assert len(p.items) == 2
+    text = p.notes.text()
+    assert "loose_rect_mm.dxf: 40.0 × 20.0 mm" in text and "joined" in text
+    assert "shapes_mm.svg: 100.0 × 50.0 mm" in text
+    p.close()
+
+
+def test_unitless_dxf_asks_once_and_inch_fix(app, monkeypatch):
+    asked = []
+    monkeypatch.setattr(co2_page, "ask_unitless", lambda parent, name: asked.append(name) or "mm")
+    p = page(app)
+    p.add_files([str(IMP / "rect_unitless.dxf")])
+    p.add_files([str(IMP / "rect_unitless.dxf")])
+    assert asked == ["rect_unitless.dxf"]                    # remembered after the first
+    it = p.items[-1]
+    p.scene.clearSelection()
+    it.setSelected(True)
+    assert p.units_box.isVisibleTo(p)
+    p.inch_btn.click()
+    w, h = it.part.size()
+    assert (round(w, 3), round(h, 3)) == (25.4, 12.7)
+    p.do_undo()
+    assert round(p.items[-1].part.size()[0], 3) == 1.0
+    p.close()
+
+
+def test_layer_table_sets_and_remembers_operations(app):
+    p = page(app)
+    p.add_files([str(IMP / "curves_layers.dxf")])
+    it = p.items[0]
+    p.scene.clearSelection()
+    it.setSelected(True)
+    assert set(p.layer_boxes) == {"CUT", "ENGRAVE", "HOLES"}
+    box = p.layer_boxes["HOLES"]
+    box.setCurrentIndex(box.findData("guide"))
+    assert p.items[0].part.op_of("HOLES") == "guide"
+    assert p.layer_memory()["HOLES"] == "ignore"
+    p.add_files([str(IMP / "curves_layers.dxf")])            # the next import remembers
+    assert p.items[-1].part.op_of("HOLES") == "guide"
+    p.close()
+
+
+def test_split_into_separate_parts_from_the_menu(app):
+    p = page(app)
+    p.add_files([str(IMP / "blocks.dxf")])
+    it = p.items[0]
+    p.scene.clearSelection()
+    it.setSelected(True)
+    m = p.build_part_menu(it)
+    [a for a in m.actions() if a.text() == "Split into separate parts"][0].trigger()
+    assert len(p.items) == 2 and len(p.selected()) == 2
+    p.do_undo()
+    assert len(p.items) == 1
+    p.close()
+
+
+def test_open_recent_lists_imports(app):
+    p = page(app)
+    p.add_files([str(IMP / "px_96dpi.svg")])
+    p.fill_recent()
+    names = [a.text() for a in p.recent_menu.actions()]
+    assert names[0] == "px_96dpi.svg"
+    p.recent_menu.actions()[0].trigger()
+    assert len(p.items) == 2
+    p.close()
