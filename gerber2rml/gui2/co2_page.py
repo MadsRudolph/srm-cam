@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGraphicsItem,
     QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView,
     QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QListWidget, QListWidgetItem,
-    QApplication, QMenu, QMessageBox, QPushButton,
+    QApplication, QMenu, QPushButton,
     QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
@@ -259,17 +259,7 @@ def text_rings(text: str, size: float, family: str = "", bold: bool = False):
 
 def ask_unitless(parent, name: str) -> str | None:
     """A DXF that does not say its units: millimetres or inches? (None: cancel)."""
-    box = QMessageBox(parent)
-    box.setWindowTitle("Which units?")
-    box.setText(f"{name} does not say what its units are.")
-    box.setInformativeText("Was it drawn in millimetres or in inches? The answer is "
-                           "remembered for the next drawing without units (you can still fix "
-                           "a part's size with ×25.4 / ÷25.4 in its panel).")
-    mm = box.addButton("Millimetres", QMessageBox.AcceptRole)
-    inch = box.addButton("Inches", QMessageBox.AcceptRole)
-    box.addButton(QMessageBox.Cancel)
-    box.exec()
-    return "mm" if box.clickedButton() is mm else "inches" if box.clickedButton() is inch else None
+    return co2_dialogs.ask_unitless(parent, name)
 
 
 RECENT_MAX = 8

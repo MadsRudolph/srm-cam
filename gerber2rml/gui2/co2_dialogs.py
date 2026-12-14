@@ -180,3 +180,28 @@ def ask_holes(parent, names) -> dict | None:
     return {"name": kind.currentText(), "pattern": ["one", "grid", "ring"][pattern.currentIndex()],
             "cols": cols.value(), "rows": rows.value(), "dx": dx.value(), "dy": dy.value(),
             "n": n.value(), "radius": rad.value()}
+
+
+def ask_unitless(parent, name: str) -> str | None:
+    """"mm" or "inches" for a DXF that does not say its units (None: cancel)."""
+    from PySide6.QtWidgets import QPushButton
+    d = QDialog(parent)
+    d.setWindowTitle("Which units?")
+    v = QVBoxLayout(d)
+    lab = QLabel(f"{name} does not say what its units are. Was it drawn in millimetres or "
+                 "in inches? The answer is remembered for the next drawing without units "
+                 "(a part's size can still be fixed with ×25.4 / ÷25.4 in its panel).")
+    lab.setWordWrap(True)
+    v.addWidget(lab)
+    got = {}
+    bb = QDialogButtonBox()
+    for text, val in (("Millimetres", "mm"), ("Inches", "inches")):
+        b = QPushButton(text)
+        b.clicked.connect(lambda _=False, val=val: (got.setdefault("u", val), d.accept()))
+        bb.addButton(b, QDialogButtonBox.AcceptRole)
+    bb.addButton(QDialogButtonBox.Cancel)
+    bb.rejected.connect(d.reject)
+    v.addWidget(bb)
+    if d.exec() != QDialog.Accepted:
+        return None
+    return got.get("u")
