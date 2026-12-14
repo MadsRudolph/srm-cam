@@ -1321,3 +1321,48 @@ def test_stencil_frame_and_outline_from_the_panel(app, laser):
     p.pins.setChecked(False)
     assert len(it.part.raw["#ff0000"]) == 47 + 1
     p.close()
+
+
+# ------------------------------------------------------------ polish
+def test_material_thickness_tint_and_confirm_warnings(app, laser):
+    p = page(app)
+    p.material.setCurrentText("acrylic-5mm")
+    assert p.thick.value() == 5
+    tint = p.sheet_item.brush().color()
+    p.material.setCurrentText("mdf-3mm")
+    assert p.thick.value() == 3 and p.sheet_item.brush().color() != tint
+    p.add_parts([square()])
+    text = p.confirm_text()
+    assert "3 mm thick" in text and "not tested" in text and "Never PVC" in text
+    p.material.setCurrentText("acrylic-3mm")
+    assert "not tested" not in p.confirm_text()
+    p.close()
+
+
+def test_rename_and_delete_own_material(app, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog
+    from gerber2rml.gui2 import dialogs
+    p = page(app)
+    co2_page.save_material("my-ply-4mm", dict(p.mats["acrylic-3mm"], verified=False))
+    p._reload_materials("my-ply-4mm")
+    assert p.mat_delete.isEnabled() and p.thick.value() == 4
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("ply-4mm", True))
+    p.rename_material()
+    assert "ply-4mm" in p.mats and "my-ply-4mm" not in p.mats
+    monkeypatch.setattr(dialogs, "confirm", lambda *a, **k: True)
+    p.delete_material()
+    assert "ply-4mm" not in p.mats
+    p.material.setCurrentText("acrylic-3mm")
+    assert not p.mat_delete.isEnabled()
+    p.close()
+
+
+def test_shortcuts_overlay_lists_the_keys(app):
+    p = page(app)
+    html = p.shortcuts_html()
+    for k in ("Ctrl+A", "Raster (fill)", "Shift+Delete", "Space + drag"):
+        assert k in html
+    p.show_shortcuts()
+    assert p._shortcuts_dialog.isVisible()
+    p._shortcuts_dialog.close()
+    p.close()

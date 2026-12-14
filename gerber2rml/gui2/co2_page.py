@@ -158,6 +158,56 @@ def save_material(name: str, preset: dict) -> None:
     cfg.sync()
 
 
+def delete_material(name: str) -> bool:
+    """Take a preset of the user's away (built-in ones cannot be)."""
+    cfg = QSettings(*SETTINGS)
+    try:
+        user = json.loads(cfg.value("materials", "") or "{}")
+    except (TypeError, ValueError):
+        return False
+    if name not in user:
+        return False
+    del user[name]
+    cfg.setValue("materials", json.dumps(user))
+    cfg.sync()
+    return True
+
+
+def user_materials() -> set:
+    try:
+        return set(json.loads(QSettings(*SETTINGS).value("materials", "") or "{}"))
+    except (TypeError, ValueError):
+        return set()
+
+
+HAZARD_WORDS = ("pvc", "vinyl", "polycarbonate", "lexan", "abs")
+
+
+def material_thickness(name: str) -> float | None:
+    """The thickness a preset's name says (acrylic-3mm -> 3), or None."""
+    import re
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*mm", name.lower())
+    if m:
+        return float(m.group(1).replace(",", "."))
+    m = re.search(r"(\d+)\s*mil", name.lower())
+    return float(m.group(1)) * 0.0254 if m else None
+
+
+def sheet_tint(name: str) -> QColor:
+    """The sheet drawn in the colour of what it is (see-through for clear plastics)."""
+    low = name.lower()
+    if any(w in low for w in ("acrylic", "pmma", "perspex", "plexi", "mylar", "pet")):
+        c = QColor(theme.LIVE)
+        c.setAlpha(28)
+    elif any(w in low for w in ("mdf", "wood", "ply", "card", "paper")):
+        c = QColor(theme.COPPER)
+        c.setAlpha(55)
+    else:
+        c = QColor(theme.TEXT_3)
+        c.setAlpha(30)
+    return c
+
+
 def text_part(text: str, height_mm: float) -> Part | None:
     """``text`` as closed outlines (bold sans, capitals ``height_mm`` tall),
     a Part set to engrave: the glyphs are filled even-odd, so the inside of
@@ -734,6 +784,8 @@ class Co2Page(QWidget):
             "Fit", "Show the whole bed (F). Wheel zooms about the mouse; drag with the middle "
             "button, or hold Space and drag, to pan.", lambda: self.view.fit())
         row2.addWidget(self.fit_btn)
+        self.help_btn = self._tool_button("?", "Keyboard shortcuts (?)", self.show_shortcuts)
+        row2.addWidget(self.help_btn)
         v.addLayout(row2)
 
     def _spin(self, lo, hi, value=0.0, suffix=" mm", decimals=1, tip=""):
@@ -1057,9 +1109,17 @@ class Co2Page(QWidget):
                              "freely)")
         f = self._form()
         f.addRow(self._label("Size"), self._pair("W", self.sheet_w, "H", self.sheet_h))
+        self.thick = self._spin(0.05, 30, 3, decimals=2,
+                                tip="How thick the material is: set the laser's focus to it "
+                                "(the material's name gives it when it says, e.g. 3mm)")
         f.addRow(self._label("Gap"), self.gap)
         f.addRow(self._label("Snap"), self.snap)
+        f.addRow(self._label("Thick"), self.thick)
         self.sheet_sec.add_layout(f)
+        self.sheet_legend = QLabel(self.legend.text())
+        self.sheet_legend.setStyleSheet(f"color: {theme.TEXT_3}")
+        self.sheet_legend.setToolTip("What the colours on the bed mean")
+        self.sheet_sec.add(self.sheet_legend)
         col.addWidget(self.sheet_sec)
 
         # --- the material, always
@@ -1144,7 +1204,16 @@ class Co2Page(QWidget):
             self.adv_fold.add(w)
         sb = self._tool_button("Save as material…", "Keep these settings as a preset",
                                self.save_material)
-        self.adv_fold.add(sb)
+        self.mat_rename = self._tool_button("Rename…", "Rename this preset of yours",
+                                            self.rename_material)
+        self.mat_delete = self._tool_button("Delete", "Delete this preset of yours (the "
+                                            "built-in ones stay)", self.delete_material)
+        mb = QHBoxLayout()
+        mb.setSpacing(2)
+        for w in (sb, self.mat_rename, self.mat_delete):
+            mb.addWidget(w)
+        mb.addStretch(1)
+        self.adv_fold.body.addLayout(mb)
         self.mat_sec.add(self.adv_fold)
         col.addWidget(self.mat_sec)
 
@@ -1263,6 +1332,56 @@ class Co2Page(QWidget):
             self._shortcut(key, fn)
         for op, key in OP_KEYS.items():
             self._shortcut(key, lambda op=op: self.set_op(op))
+        self._shortcut("?", self.show_shortcuts)
+        self._shortcut("Shift+/", self.show_shortcuts)
+
+    SHORTCUTS = (
+        ("Tools", (("V", "Select"), ("R", "Rectangle"), ("U", "Rounded rectangle"),
+                   ("O", "Circle / ellipse"), ("P", "Polygon"), ("S", "Slot"), ("L", "Line"),
+                   ("E", "Edit lines of the selected part"), ("T", "Text"),
+                   ("Esc", "Back to Select / leave Edit lines"))),
+        ("Drawing", (("Shift + drag", "Square / circle; keeps proportions on a handle"),
+                     ("Alt + drag a handle", "Resize from the centre"),
+                     ("Ctrl + drag", "No snapping"), ("Click once", "Type the size"))),
+        ("Parts", (("Ctrl+A", "Select all"), ("Ctrl+D", "Duplicate"), ("Delete", "Delete"),
+                   ("Ctrl+R", "Rotate 90°"), ("Shift+H / Shift+V", "Mirror"),
+                   ("Arrows", "Nudge 1 mm (Shift: 10 mm); nothing selected: jog the head"),
+                   ("Click a selected part", "Pick one path of it"),
+                   ("Double-click a part", "Edit its lines"))),
+        ("What lines do", (("1", "Cut"), ("2", "Score"), ("3", "Engrave (deeper line)"),
+                           ("4", "Raster (fill)"), ("5", "Guide (never burned)"))),
+        ("Edit lines", (("Click / Shift+click", "Pick a side / add more"),
+                        ("Double-click", "The whole path"),
+                        ("Delete", "Remove the picked lines"),
+                        ("Shift+Delete", "Remove the whole paths"),
+                        ("Drag a corner", "Move it"))),
+        ("View and files", (("Wheel", "Zoom about the mouse"),
+                            ("Middle drag / Space + drag", "Pan"), ("F", "Fit the bed"),
+                            ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"), ("Ctrl+O", "Add files"),
+                            ("Ctrl+S / Ctrl+Shift+O", "Save / open the layout"))))
+
+    def shortcuts_html(self) -> str:
+        rows = []
+        for group, keys in self.SHORTCUTS:
+            rows.append(f'<tr><td colspan="2" style="padding-top:8px; color:{theme.TEXT_3}">'
+                        f"<b>{group}</b></td></tr>")
+            rows += [f"<tr><td style='padding-right:16px'><b>{k}</b></td><td>{v}</td></tr>"
+                     for k, v in keys]
+        return "<table>" + "".join(rows) + "</table>"
+
+    def show_shortcuts(self):
+        from PySide6.QtWidgets import QDialog, QVBoxLayout, QDialogButtonBox
+        d = QDialog(self)
+        d.setWindowTitle("CO2 laser: keyboard and mouse")
+        v = QVBoxLayout(d)
+        lab = QLabel(self.shortcuts_html())
+        lab.setTextFormat(Qt.RichText)
+        v.addWidget(lab)
+        bb = QDialogButtonBox(QDialogButtonBox.Close)
+        bb.rejected.connect(d.reject)
+        v.addWidget(bb)
+        d.open()
+        self._shortcuts_dialog = d
 
     def part_menu(self, item, pos):
         """Right-click on a part: what can be done to it (and the others picked)."""
@@ -2726,6 +2845,7 @@ class Co2Page(QWidget):
                 "sheet": [self.sheet_w.value(), self.sheet_h.value()], "gap": self.gap.value(),
                 "snap": self.snap.currentIndex(), "passes": self.passes.value(),
                 "kerf": self.kerf.value(), "free": self.free.isChecked(),
+                "thick": self.thick.value(),
                 "free_mm": self.free_mm.value(), "burn": self.burn.isChecked(),
                 "spread": self.spread.isChecked(), "air": self.air.isChecked(),
                 "autofocus": self.autofocus.isChecked(),
@@ -2740,7 +2860,7 @@ class Co2Page(QWidget):
                 self.sheet_w.setValue(st["sheet"][0])
                 self.sheet_h.setValue(st["sheet"][1])
             for key, w in (("gap", self.gap), ("passes", self.passes), ("kerf", self.kerf),
-                           ("free_mm", self.free_mm)):
+                           ("free_mm", self.free_mm), ("thick", self.thick)):
                 if key in st:
                     w.setValue(st[key])
             if "snap" in st:
@@ -3247,7 +3367,15 @@ class Co2Page(QWidget):
             pw.setValue(s["power"]); sp.setValue(s["speed"]); ppi.setValue(int(s["ppi"]))
         self.kerf.setValue(float(m.get("kerf", 0.0)))
         self.spread.setChecked(bool(m.get("spread", m.get("spread_heat", False))))
+        t = m.get("thickness") or material_thickness(name)
+        if t:
+            self.thick.setValue(float(t))
         self._syncing = False
+        if hasattr(self, "sheet_item"):
+            self.sheet_item.setBrush(sheet_tint(name))
+        mine = name in user_materials()
+        self.mat_rename.setEnabled(mine)
+        self.mat_delete.setEnabled(mine)
         self.verified.setText("✔ tested" if m.get("verified") else "⚠ untested")
         self.verified.setStyleSheet(f"color: {theme.VERIFIED if m.get('verified') else theme.CAUTION}")
         self.verified.setToolTip(
@@ -3276,6 +3404,37 @@ class Co2Page(QWidget):
         return {op: PenSetting(pw.value(), sp.value(), ppi.value())
                 for op, (pw, sp, ppi) in self.spins.items()}
 
+    def _reload_materials(self, pick: str):
+        self.mats = load_materials()
+        self.material.blockSignals(True)
+        self.material.clear()
+        self.material.addItems(list(self.mats))
+        self.material.blockSignals(False)
+        self.material.setCurrentText(pick if pick in self.mats else next(iter(self.mats)))
+        self.on_material(self.material.currentText())
+
+    def rename_material(self):
+        old = self.material.currentText()
+        if old not in user_materials():
+            return
+        new, ok = QInputDialog.getText(self, "Rename material", "New name:", text=old)
+        new = new.strip()
+        if not ok or not new or new == old:
+            return
+        save_material(new, dict(self.mats[old]))
+        delete_material(old)
+        self._reload_materials(new)
+
+    def delete_material(self):
+        name = self.material.currentText()
+        if name not in user_materials():
+            return
+        if not dialogs.confirm(self, "Delete material?", f"Delete your preset “{name}”?",
+                               "Delete"):
+            return
+        delete_material(name)
+        self._reload_materials("")
+
     def save_material(self):
         name, ok = QInputDialog.getText(self, "Save material", "Name (e.g. acrylic-4mm):",
                                         text=self.material.currentText())
@@ -3285,7 +3444,8 @@ class Co2Page(QWidget):
                                  "Have these settings cut well on this laser? Tested presets "
                                  "are shown with a tick.", "Yes, tested")
         s = self.settings()
-        preset = {"verified": tested, "kerf": self.kerf.value(), "spread": self.spread.isChecked()}
+        preset = {"verified": tested, "kerf": self.kerf.value(), "spread": self.spread.isChecked(),
+                  "thickness": self.thick.value()}
         for op in ("cut", "score", ETCH, ENGRAVE):
             preset[op] = {"power": s[op].power, "speed": s[op].speed, "ppi": s[op].ppi}
         save_material(name.strip(), preset)
@@ -3412,7 +3572,16 @@ class Co2Page(QWidget):
         ops = sorted({op for it in self.items for op in it.part.local()})
         text = f"{len(self.items)} part(s) → {self.node}\n"
         text += f"sending: {' and '.join(what)}" + (f" ({step})" if step else "") + "\n\n"
-        text += f"material: {self.material.currentText()}\n"
+        mname = self.material.currentText()
+        text += f"material: {mname}, {self.thick.value():g} mm thick (focus for it)\n"
+        m = self.mats.get(mname, {})
+        if not m.get("verified") or self.verified.text().startswith("✎"):
+            text += ("⚠ These settings are not tested on this laser"
+                     + (" (edited)" if self.verified.text().startswith("✎") else "")
+                     + ": try them on a scrap first.\n")
+        if any(w in mname.lower() for w in HAZARD_WORDS):
+            text += ("⛔ PVC and vinyl give off chlorine gas when lasered (it ruins the "
+                     "laser and your lungs); polycarbonate and ABS burn badly. Do not cut it.\n")
         if "engraving" in what:
             e = s[ENGRAVE]
             box = self.engrave_area()
@@ -3437,7 +3606,8 @@ class Co2Page(QWidget):
         if probs:
             text += "\nWarnings:\n" + "\n".join(probs) + "\n"
         text += ("\n⚠ The laser STARTS BY ITSELF as soon as the job arrives.\n"
-                 "Before you click Yes: material in, focused, exhaust on, lid closed.")
+                 "Before you click Yes: material in, focused, exhaust on, lid closed.\n"
+                 "Never PVC or vinyl (chlorine gas).")
         return text
 
     def send(self):
