@@ -55,6 +55,7 @@ hiddenimports += collect_submodules("pyqtgraph")
 hiddenimports += collect_submodules("OpenGL")      # PyOpenGL platform/back ends
 hiddenimports += collect_submodules("gerbonara")
 hiddenimports += ["qrcode"]                        # phone photo QR (function-level import)
+hiddenimports += ["svgelements"]                   # CO2 page SVG import (function-level import)
 
 # ---- macOS: pyusb and the libusb it loads --------------------------------
 # engine/millsetup.py reads and sets the mill's own settings over USB control

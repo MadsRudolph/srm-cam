@@ -12,6 +12,7 @@ license = { text = "MIT" }
 dependencies = [
     "gerbonara>=1.0",
     "shapely>=2.0",
+    "svgelements>=1.9",   # SVG import on the CO2 laser page (pure Python)
 ]
 
 [project.optional-dependencies]

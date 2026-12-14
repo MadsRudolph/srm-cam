@@ -21,6 +21,9 @@
 # --- direct app dependencies ---------------------------------------------
 gerbonara==1.6.3
 shapely==2.1.2
+# added 2026-12 for the CO2 page's SVG import (pure Python, no dependencies);
+# not yet re-verified on the Windows build machine
+svgelements==1.9.6
 PySide6==6.11.1
 matplotlib==3.11.0
 pyqtgraph==0.14.0
