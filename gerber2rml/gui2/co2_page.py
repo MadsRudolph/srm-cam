@@ -763,6 +763,36 @@ class Co2Page(QWidget):
         self.shrink_kind.currentIndexChanged.connect(self.on_shrink_edit)
         self.shrink_val.valueChanged.connect(self.on_shrink_edit)
         self.part_sec.add(self.stencil_box)
+        # its own power and speed
+        self.own_fold = widgets.Disclosure("This part's own power and speed")
+        self.own_on = QCheckBox("Use its own (not the material's)")
+        self.own_on.setToolTip("Cut or score this part at its own setting: a test piece, or a "
+                               "deeper score on one panel. Engraving always uses the "
+                               "material's setting (one bitmap, one setting).")
+        self.own_on.toggled.connect(self.on_own_toggled)
+        self.own_fold.add(self.own_on)
+        og = QGridLayout()
+        og.setSpacing(theme.GAP_XS)
+        for c, text in enumerate(("", "Power %", "Speed %", "PPI")):
+            lab = QLabel(text)
+            lab.setStyleSheet(f"color: {theme.TEXT_3}")
+            og.addWidget(lab, 0, c)
+        self.own_spins = {}
+        for r, op in enumerate(VECTOR_OPS, 1):
+            pw, sp, ppi = ExprSpin(), ExprSpin(), QSpinBox()
+            pw.setRange(0, 100); pw.setDecimals(1)
+            sp.setRange(0.1, 100); sp.setDecimals(1)
+            ppi.setRange(1, 1000)
+            lab = QLabel(op.capitalize())
+            lab.setStyleSheet(f"color: {OP_COLOUR[op].name()}; font-weight: bold")
+            og.addWidget(lab, r, 0)
+            for c, w in enumerate((pw, sp, ppi), 1):
+                w.setMinimumWidth(64)
+                og.addWidget(w, r, c)
+                w.valueChanged.connect(self.on_own_edit)
+            self.own_spins[op] = (pw, sp, ppi)
+        self.own_fold.body.addLayout(og)
+        self.part_sec.add(self.own_fold)
         col.addWidget(self.part_sec)
 
         # --- several parts selected
@@ -1482,6 +1512,7 @@ class Co2Page(QWidget):
             self.sang.setValue(ang - 360 if ang > 180 else ang)
             self.mode.setCurrentIndex(MODES.index(it.part.mode))
             self.shape_rows(it.part)
+            self.load_own(it.part)
             st = self._stencil_item()
             if st is not None:
                 prm = st.part.params
@@ -1502,6 +1533,48 @@ class Co2Page(QWidget):
                 self.stencil_unlock.setChecked(bool(prm.get("unlocked")))
         finally:
             self._syncing = False
+
+    def load_own(self, part):
+        """The own-settings fields show the part's, or the material's to start from."""
+        glob = self.settings()
+        own = part.pens or {}
+        self.own_on.setChecked(bool(own))
+        for op, (pw, sp, ppi) in self.own_spins.items():
+            v = own.get(op) or {"power": glob[op].power, "speed": glob[op].speed,
+                                "ppi": glob[op].ppi}
+            pw.setValue(float(v["power"]))
+            sp.setValue(float(v["speed"]))
+            ppi.setValue(int(v["ppi"]))
+            for w in (pw, sp, ppi):
+                w.setEnabled(bool(own))
+
+    def _own_values(self) -> dict:
+        return {op: {"power": pw.value(), "speed": sp.value(), "ppi": ppi.value()}
+                for op, (pw, sp, ppi) in self.own_spins.items()}
+
+    def on_own_toggled(self, on):
+        if self._syncing:
+            return
+        sel = self.selected()
+        if len(sel) != 1:
+            return
+        self.remember()
+        sel[0].part.pens = self._own_values() if on else None
+        for row in self.own_spins.values():
+            for w in row:
+                w.setEnabled(on)
+        self.on_selection()
+        self.check()
+
+    def on_own_edit(self, *_):
+        if self._syncing:
+            return
+        sel = self.selected()
+        if len(sel) != 1 or not sel[0].part.pens:
+            return
+        self.remember(merge="own")
+        sel[0].part.pens = self._own_values()
+        self.check()
 
     def shape_rows(self, part):
         """The corner radius and sides fields: for a drawn shape that has them."""
@@ -1537,6 +1610,8 @@ class Co2Page(QWidget):
             bits.append("paste stencil: size locked to the board")
         if part.sx < 0 or part.sy < 0:
             bits.append("mirrored")
+        if part.pens:
+            bits.append("own power and speed")
         n_open = shapes.open_paths(part.raw)
         if n_open:
             bits.append(f"{n_open} open line(s): cut or score only")

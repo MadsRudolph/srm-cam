@@ -995,3 +995,20 @@ def test_autosave_is_offered_back(app):
     assert [it.part.params["kind"] for it in q.items] == ["rect"]
     assert not q.restore_btn.isVisibleTo(q)
     q.close()
+
+
+def test_a_part_with_its_own_settings(app):
+    p = page(app)
+    p.add_parts([square("a"), square("b")])
+    p.scene.clearSelection()
+    p.items[1].setSelected(True)
+    p.own_on.setChecked(True)
+    p.own_spins["cut"][0].setValue(42)
+    assert p.items[1].part.pens["cut"]["power"] == 42
+    assert "own power" in p.sel_size.text()
+    d = decode(p.build())
+    assert len({m[0] for m in d.moves if m[1]}) == 2          # two pens burn
+    p.do_undo()
+    p.do_undo()
+    assert p.items[1].part.pens is None
+    p.close()
