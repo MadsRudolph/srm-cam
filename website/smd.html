@@ -123,7 +123,7 @@
 <h3 id="stencil-need">What you need</h3>
 <div class="tbl-wrap"><table>
 <tr><th>What</th><th>Which</th></tr>
-<tr><td>Laser</td><td>The GCC Spirit, plugged into the SRM-CAM PC by USB and switched on</td></tr>
+<tr><td>Laser</td><td>The GCC Spirit, switched on, with its <strong>white USB cable</strong> plugged into the SRM-CAM PC: SRM-CAM controls the laser through it</td></tr>
 <tr><td>Sheet</td><td>7&nbsp;mil (0.18&nbsp;mm) mylar, with masking tape on the back</td></tr>
 <tr><td>Gerbers</td><td>The board's folder with its paste layer and Edge.Cuts: <strong>B.Paste</strong> on the usual board (parts on the copper face), <strong>F.Paste</strong> if the parts are on top. <span class="ui">Send to SRM-CAM</span> plots both.</td></tr>
 </table></div>
@@ -136,7 +136,7 @@
   <li><span class="st">Tune it</span><span class="ui">Openings</span> makes the holes smaller than the pads (a percentage or a fixed distance) for less paste on fine-pitch parts. <span class="ui">Frame</span> cuts it out of the sheet with a border, and <span class="ui">Pin holes</span> adds holes to line it up on pins. <span class="ui">Outline</span> scores the board's edge on the foil, to line the stencil up with the board.</li>
   <li><span class="st">Place it</span>Drag it on the bed, or type <span class="ui">X</span> and <span class="ui">Y</span>; keep it clear of the ruler, the hatched strip along the back. Several boards' stencils can share one sheet: <span class="ui">Arrange</span> packs them.</li>
   <li><span class="st">Mylar in the laser</span>Masking tape on the back of the mylar makes the cut-out slugs come away with the tape. Without tape, <span class="ui">Burn holes out instead of cutting round them</span> fills each hole instead.</li>
-  <li><span class="st">Send to laser</span>The button shows about how long the job takes. Or <span class="ui">Save .gcc…</span> to send it from another PC. <span class="ui">Frame</span> first moves the head round the job with the laser off; turn on the red pointer to see where it lands.</li>
+  <li><span class="st">Send to laser</span>Plug the laser's white USB cable into your PC first; the page says when it sees the laser. The button shows about how long the job takes. Or <span class="ui">Save .gcc…</span> to send it from another PC. <span class="ui">Frame</span> first moves the head round the job with the laser off; turn on the red pointer to see where it lands.</li>
 </ol>
 <figure class="fig">
   <img src="img/co2_stencil.png" alt="SRM-CAM's CO2 page zoomed in on the ESP32 board's paste stencil in the bed's back-left corner, its 182 openings in red and the board outline in blue. On the right the selected stencil's panel: position, size locked to the board, Side Top with Switch to bottom and Add bottom too, Openings Full size, Frame, Outline Scored on the foil, the Cut, Score, Engrave, Raster and Guide operation buttons, the material mylar-7mil marked tested, orange warnings about two narrow openings and thin foil between holes, and Send to laser about 25 s" loading="lazy">
