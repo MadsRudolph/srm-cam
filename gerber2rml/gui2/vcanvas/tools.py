@@ -423,3 +423,71 @@ class EditTool(Tool):
         for it in (self.mark, self.nodes, self.node_mark, self.hover):
             if it.scene():
                 it.scene().removeItem(it)
+
+
+# ---------------------------------------------------------------- measuring
+def measure_words(a, b) -> str:
+    """Distance from ``a`` to ``b`` in words: length, across, down, angle."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    ang = math.degrees(math.atan2(-dy, dx))
+    return f"{math.hypot(dx, dy):.2f} mm  (across {dx:+.2f}, down {dy:+.2f}, {ang:.1f}°)"
+
+
+class MeasureTool(Tool):
+    """Drag between two points (they snap like drawn points) to read the
+    distance; the reading stays until the next drag. Esc: back to Select."""
+    kind = "measure"
+
+    def __init__(self, page):
+        super().__init__(page)
+        self.start = None
+        self.line = QGraphicsPathItem()
+        self.line.setPen(_pen(theme.CAUTION, 1.5))
+        self.line.setZValue(70)
+        self.text = QGraphicsSimpleTextItem("")
+        self.text.setBrush(QColor(theme.CAUTION))
+        self.text.setFlag(self.text.GraphicsItemFlag.ItemIgnoresTransformations)
+        self.text.setZValue(71)
+        page.scene.addItem(self.line)
+        page.scene.addItem(self.text)
+        self.words = ""
+
+    def _pt(self, pt, e):
+        if e.modifiers() & Qt.ControlModifier:
+            return (pt.x(), pt.y())
+        return self.page.snap_point(pt.x(), pt.y())
+
+    def press(self, pt, e):
+        if e.button() != Qt.LeftButton:
+            return False
+        self.start = self._pt(pt, e)
+        return True
+
+    def move(self, pt, e):
+        if self.start is None:
+            return False
+        b = self._pt(pt, e)
+        self.line.setPath(_path([[self.start, b]]))
+        self.words = measure_words(self.start, b)
+        self.text.setText(self.words)
+        self.text.setPos(b[0], b[1])
+        return True
+
+    def release(self, pt, e):
+        if self.start is None:
+            return False
+        self.move(pt, e)
+        self.start = None
+        self.page.show_notes("Measured: " + self.words)
+        return True
+
+    def key(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.page.set_tool(None)
+            return True
+        return False
+
+    def finish(self):
+        for it in (self.line, self.text):
+            if it.scene():
+                it.scene().removeItem(it)

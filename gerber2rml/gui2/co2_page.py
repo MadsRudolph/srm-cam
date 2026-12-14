@@ -49,7 +49,7 @@ from gerber2rml.engine.gcc_spirit import BED_MM, device, materials
 from gerber2rml import platform as plat
 from gerber2rml.engine.gcc_spirit import shapes
 from gerber2rml.gui2 import co2_dialogs, dialogs, theme, widgets
-from gerber2rml.gui2.vcanvas.tools import DrawTool, EditTool
+from gerber2rml.gui2.vcanvas.tools import DrawTool, EditTool, MeasureTool
 from gerber2rml.gui2.vcanvas.view import CanvasView
 from gerber2rml.gui2.vcanvas.fields import ExprSpin
 from gerber2rml.gui2.vcanvas.handles import Handles
@@ -99,6 +99,8 @@ TOOLS = [
     ("edit", "Edit lines", "E", "Pick lines or corners of the selected part: Delete removes "
                                 "them (one side of a rectangle, say); Shift+Delete the whole "
                                 "path; drag a corner to move it. Double-click a part also edits it"),
+    ("measure", "Measure", "M", "Drag between two points to read the distance (they snap to "
+                                "corners and the grid; Ctrl: free)"),
 ]
 PAN_ROOM = 400.0                     # mm round the bed the view can pan into
 JOG_COLLECT_MS = 700
@@ -1339,7 +1341,7 @@ class Co2Page(QWidget):
         ("Tools", (("V", "Select"), ("R", "Rectangle"), ("U", "Rounded rectangle"),
                    ("O", "Circle / ellipse"), ("P", "Polygon"), ("S", "Slot"), ("L", "Line"),
                    ("E", "Edit lines of the selected part"), ("T", "Text"),
-                   ("Esc", "Back to Select / leave Edit lines"))),
+                   ("M", "Measure"), ("Esc", "Back to Select / leave Edit lines"))),
         ("Drawing", (("Shift + drag", "Square / circle; keeps proportions on a handle"),
                      ("Alt + drag a handle", "Resize from the centre"),
                      ("Ctrl + drag", "No snapping"), ("Click once", "Type the size"))),
@@ -2554,6 +2556,8 @@ class Co2Page(QWidget):
                 self.set_tool(None)
                 return
             self.edit_lines(sel[0])
+        elif key == "measure":
+            self.set_tool(MeasureTool(self))
         else:
             self.set_tool(DrawTool(self, key))
 

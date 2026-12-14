@@ -1366,3 +1366,18 @@ def test_shortcuts_overlay_lists_the_keys(app):
     assert p._shortcuts_dialog.isVisible()
     p._shortcuts_dialog.close()
     p.close()
+
+
+def test_measure_tool(app):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from gerber2rml.gui2.vcanvas.tools import MeasureTool, measure_words
+    assert measure_words((0, 0), (30, 40)).startswith("50.00 mm")
+    p = page(app)
+    QTest.keyClick(p.view, Qt.Key_M)
+    assert isinstance(p.view.tool, MeasureTool)
+    _drag(p.view, (100, 100), (130, 140))
+    assert "Measured: 50.00 mm" in p.notes.text()
+    QTest.keyClick(p.view, Qt.Key_Escape)
+    assert p.view.tool is None
+    p.close()
