@@ -1189,3 +1189,104 @@ def test_open_recent_lists_imports(app):
     p.recent_menu.actions()[0].trigger()
     assert len(p.items) == 2
     p.close()
+
+
+# ------------------------------------------------------------ the Make menu
+def test_holes_one_grid_and_ring(app, monkeypatch):
+    from gerber2rml.gui2 import co2_dialogs
+    p = page(app)
+    ans = {"name": "M3 hole (3.4)", "pattern": "grid", "cols": 3, "rows": 2, "dx": 10, "dy": 8,
+           "n": 6, "radius": 20}
+    monkeypatch.setattr(co2_dialogs, "ask_holes", lambda parent, names: dict(ans))
+    p.add_holes()
+    part = p.items[-1].part
+    assert len(part.raw["#ff0000"]) == 6
+    assert [round(v, 2) for v in part.size()] == [23.4, 11.4]
+    ans["pattern"] = "ring"
+    p.add_holes()
+    assert len(p.items[-1].part.raw["#ff0000"]) == 6
+    ans["pattern"] = "one"
+    p.add_holes()
+    assert p.items[-1].part.params["kind"] == "ellipse"
+    p.close()
+
+
+def test_test_grid_keeps_its_layout_and_settings(app, monkeypatch):
+    from gerber2rml.gui2 import co2_dialogs
+    p = page(app)
+    monkeypatch.setattr(co2_dialogs, "ask_test_grid", lambda parent, ops: {
+        "op": "cut", "power": (20, 60, 2), "speed": (1, 3, 3), "size": 10, "labels": True})
+    p.add_test_grid()
+    squares = [it.part for it in p.items if it.part.pens]
+    assert len(squares) == 6
+    xs = sorted({round(q.x, 3) for q in squares})
+    assert len(xs) == 3 and len({round(b - a, 3) for a, b in zip(xs, xs[1:])}) == 1
+    names = [l.name for l in plan_layers_of(p)]
+    assert len([n for n in names if n.startswith("cut ")]) == 6
+    p.close()
+
+
+def test_grid_copy_offset_and_combine(app, monkeypatch):
+    from gerber2rml.gui2 import co2_dialogs
+    p = page(app)
+    p.add_parts([square("a", 10)])
+    monkeypatch.setattr(co2_dialogs, "ask_grid", lambda parent: (2, 2, 5, 5))
+    p.grid_copy()
+    assert len(p.items) == 4
+    a, b = p.items[0], p.items[1]
+    assert round(b.part.x - a.part.x, 6) == 15
+    monkeypatch.setattr(co2_dialogs, "ask_number", lambda *a, **k: 2.0)
+    p.scene.clearSelection()
+    a.setSelected(True)
+    p._placing = True
+    a.setPos(100, 100)                                     # clear of the bed's edge
+    p._placing = False
+    p.offset_part()
+    assert [round(v, 1) for v in p.items[-1].part.size()] == [14.0, 14.0]
+    assert round(p.items[-1].part.x, 3) == round(a.part.x - 2, 3)
+    # union of the 14 mm outline and the square inside it: just the outline
+    p.scene.clearSelection()
+    a.setSelected(True)
+    p.items[-1].setSelected(True)
+    n = len(p.items)
+    p.combine("union")
+    assert len(p.items) == n - 1
+    assert [round(v, 1) for v in p.items[-1].part.size()] == [14.0, 14.0]
+    p.do_undo()
+    assert len(p.items) == n
+    p.close()
+
+
+def test_subtract_keeps_the_first_picked(app):
+    p = page(app)
+    p.add_parts([square("big", 20), square("small", 6)])
+    big, small = p.items
+    small.setPos(big.pos().x() + 7, big.pos().y() + 7)
+    p.scene.clearSelection()
+    big.setSelected(True)
+    small.setSelected(True)
+    p.combine("difference")
+    part = p.items[-1].part
+    assert len(part.raw["#ff0000"]) == 2 and part.name.startswith("big")
+    p.close()
+
+
+def test_picture_part_is_engraved(app, monkeypatch, tmp_path):
+    from PySide6.QtGui import QColor, QImage
+    from gerber2rml.gui2 import co2_dialogs
+    img = QImage(40, 20, QImage.Format_RGB32)
+    img.fill(QColor("white"))
+    for x in range(20):
+        for y in range(20):
+            img.setPixelColor(x, y, QColor("black"))
+    fn = tmp_path / "logo.png"
+    img.save(str(fn))
+    monkeypatch.setattr(co2_dialogs, "ask_image", lambda parent, w, h: {
+        "w": 30, "threshold": 128, "dither": False, "invert": False})
+    p = page(app)
+    p.add_picture(str(fn))
+    part = p.items[-1].part
+    assert part.image is not None and [round(v, 3) for v in part.size()] == [30, 15]
+    jobs = dict(p.build_jobs())
+    assert "engraving" in jobs
+    p.close()

@@ -147,3 +147,36 @@ def ask_image(parent, w_mm: float, h_mm: float) -> dict | None:
         return None
     return {"w": w.value(), "threshold": thr.value(), "dither": dith.isChecked(),
             "invert": inv.isChecked()}
+
+
+def ask_holes(parent, names) -> dict | None:
+    """A hole or cut-out from the library, once, in a grid or on a circle."""
+    d, f = _form(parent, "Holes and cut-outs",
+                 "Screw holes, sockets and switches at their usual sizes (clearance included). "
+                 "One, a grid of them, or a ring.")
+    kind = QComboBox()
+    kind.addItems(names)
+    pattern = QComboBox()
+    pattern.addItems(["One", "Grid", "Ring"])
+    cols, rows, n = QSpinBox(), QSpinBox(), QSpinBox()
+    for s, v in ((cols, 2), (rows, 2), (n, 6)):
+        s.setRange(1, 50)
+        s.setValue(v)
+    dx, dy, rad = _spin(20, 1, 700), _spin(20, 1, 700), _spin(20, 1, 350)
+    for text, w in (("Hole", kind), ("Pattern", pattern), ("Columns", cols), ("Rows", rows),
+                    ("Across (centre to centre)", dx), ("Down (centre to centre)", dy),
+                    ("How many on the ring", n), ("Ring radius", rad)):
+        f.addRow(text, w)
+
+    def show(*_):
+        p = pattern.currentIndex()
+        for w, on in ((cols, p == 1), (rows, p == 1), (dx, p == 1), (dy, p == 1),
+                      (n, p == 2), (rad, p == 2)):
+            w.setEnabled(on)
+    pattern.currentIndexChanged.connect(show)
+    show()
+    if d.exec() != QDialog.Accepted:
+        return None
+    return {"name": kind.currentText(), "pattern": ["one", "grid", "ring"][pattern.currentIndex()],
+            "cols": cols.value(), "rows": rows.value(), "dx": dx.value(), "dy": dy.value(),
+            "n": n.value(), "radius": rad.value()}

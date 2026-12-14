@@ -269,6 +269,8 @@ class PartItem(QGraphicsPathItem):
             child.setPen(pen)
             child.setAcceptedMouseButtons(Qt.NoButton)
             self.children_paths.append(child)
+        if self.part.image:
+            self._add_picture(w, h)
         self.setToolTip(self.part.name)      # the name: on hover, never over the artwork
         m = self.page.free_margin()
         if m > 0:
@@ -280,6 +282,30 @@ class PartItem(QGraphicsPathItem):
             fr.setPen(pen)
             fr.setAcceptedMouseButtons(Qt.NoButton)
             self.children_paths.append(fr)
+
+    def _add_picture(self, w, h):
+        """What the picture will engrave, drawn as dark dots on the part."""
+        from PySide6.QtGui import QImage, QPixmap
+        from PySide6.QtWidgets import QGraphicsPixmapItem
+        import numpy as np
+        from gerber2rml.engine.gcc_spirit.raster import placed_image
+        try:
+            bits = placed_image(self.part)[0]
+        except ValueError:
+            return
+        step = max(1, int(max(bits.shape) / 800))    # a preview, not every dot
+        b = bits[::step, ::step]
+        ink = QColor(theme.FIXTURE)
+        rgba = np.zeros(b.shape + (4,), dtype=np.uint8)
+        rgba[b > 0] = (ink.red(), ink.green(), ink.blue(), 200)
+        rgba = np.ascontiguousarray(rgba)
+        img = QImage(rgba.data, b.shape[1], b.shape[0], 4 * b.shape[1],
+                     QImage.Format_RGBA8888).copy()
+        pix = QGraphicsPixmapItem(QPixmap.fromImage(img), self)
+        pix.setScale(w / max(1, b.shape[1]))
+        pix.setTransformationMode(Qt.SmoothTransformation)
+        pix.setAcceptedMouseButtons(Qt.NoButton)
+        self.children_paths.append(pix)
 
     def paint(self, painter, option, widget=None):
         w, h = self.part.size()
@@ -592,6 +618,37 @@ class Co2Page(QWidget):
         self.add_extras = QHBoxLayout()          # later additions (picture, test grid)
         self.add_extras.setSpacing(2)
         row1.addLayout(self.add_extras)
+        mk = QMenu(self)
+        for text, tip, fn in (
+                ("Holes and cut-outs…", "Screw holes, sockets, switches: one, a grid or a ring",
+                 self.add_holes),
+                ("Plate for the board", "The loaded board's outline with its mounting holes: "
+                 "a lid or base plate that fits it", self.add_board_plate),
+                ("Picture to engrave…", "A photo or logo (PNG, JPG), engraved as dots",
+                 self.add_picture),
+                ("Power / speed test grid…", "Squares at stepped settings, labelled: find the "
+                 "right setting for a new material", self.add_test_grid),
+                (None, None, None),
+                ("Grid copy…", "Copies of the selected parts in rows and columns",
+                 self.grid_copy),
+                ("Outline around (offset)…", "A new outline a set distance outside (or inside) "
+                 "the selected part", self.offset_part),
+                ("Combine (union)", "The selected closed shapes as one", lambda: self.combine("union")),
+                ("Subtract", "The other selected shapes cut out of the first one picked",
+                 lambda: self.combine("difference")),
+                ("Overlap only (intersect)", "Only where the selected shapes overlap",
+                 lambda: self.combine("intersection"))):
+            if text is None:
+                mk.addSeparator()
+                continue
+            a = mk.addAction(text)
+            a.setToolTip(tip)
+            a.triggered.connect(lambda _=False, fn=fn: fn())
+        mk.setToolTipsVisible(True)
+        self.make_btn = self._tool_button("Make", "Holes, a plate for the board, pictures, a "
+                                          "test grid, copies, outlines and combining shapes",
+                                          menu=mk)
+        self.add_extras.addWidget(self.make_btn)
         row1.addSpacing(theme.GAP_M)
         self.edit_row = QHBoxLayout()
         self.edit_row.setSpacing(2)
@@ -1623,6 +1680,233 @@ class Co2Page(QWidget):
         self.items[-1].setSelected(True)
         self.check()
 
+    def add_group(self, parts: list[Part], remember: bool = True):
+        """Parts placed relative to each other (a test grid, a pattern) go
+        onto the bed together, below what is there, keeping their layout."""
+        if not parts:
+            return
+        if remember:
+            self.remember()
+        existing = [it.part for it in self.items]
+        gap, m = self.gap.value(), self.free_margin()
+        x0 = self.snap_up(min((p.x for p in existing), default=RULER_X + m))
+        y0 = self.snap_up(max((p.y + p.size()[1] + m for p in existing),
+                              default=RULER_Y - gap) + gap + m)
+        gx = min(p.x for p in parts)
+        gy = min(p.y for p in parts)
+        gw = max(p.x + p.size()[0] for p in parts) - gx
+        gh = max(p.y + p.size()[1] for p in parts) - gy
+        dx = min(x0, max(0.0, BED_W - gw)) - gx
+        dy = min(y0, max(0.0, BED_H - gh)) - gy
+        self.scene.clearSelection()
+        for p in parts:
+            p.x += dx
+            p.y += dy
+            self._add_item(p)
+            self.items[-1].setSelected(True)
+        self.check()
+
+    # ---------- making things ----------
+    def add_holes(self):
+        from gerber2rml.engine.gcc_spirit import enclosure
+        got = co2_dialogs.ask_holes(self, list(enclosure.HOLES))
+        if got is None:
+            return
+        prm = enclosure.HOLES[got["name"]]
+        if got["pattern"] == "one":
+            part = Part(got["name"], shapes.shape_raw(dict(prm)), mode="cut", params=dict(prm))
+        else:
+            if got["pattern"] == "grid":
+                centres = enclosure.grid_positions(got["cols"], got["rows"], got["dx"], got["dy"])
+                name = f"{got['name']} ×{got['cols'] * got['rows']}"
+            else:
+                centres = enclosure.bolt_circle(got["n"], got["radius"])
+                name = f"{got['name']} ring of {got['n']}"
+            part = Part(name, {shapes.CUT: enclosure.holes_at(prm, centres)}, mode="cut")
+        self.add_parts([part])
+        self.show_notes(f"Added {part.name}. Drag it into place on its plate; Combine or "
+                        "Subtract is not needed: holes inside an outline are cut first.")
+
+    def add_board_plate(self):
+        from gerber2rml.engine.gcc_spirit import enclosure
+        got = self.board()
+        if not got:
+            self.show_notes("Load a board in the window first (its folder of Gerbers).",
+                            warn=True)
+            return
+        folder, name = got
+        try:
+            rings, holes = enclosure.board_outline_and_holes(folder, clearance=0.2)
+        except (OSError, ValueError) as e:
+            self.show_notes(f"No plate: {e}", warn=True)
+            return
+        self.add_parts([Part(f"{name} plate", {shapes.CUT: rings + holes}, mode="cut")])
+        self.show_notes(f"{name} plate: its outline and {len(holes)} mounting hole(s) "
+                        "(each 0.2 mm bigger, holes from 2.5 mm). Draw or add the "
+                        "connector cut-outs on it.")
+
+    def add_picture(self, fn=None):
+        from PySide6.QtGui import QImage
+        import numpy as np
+        if fn is None:
+            fn, _ = QFileDialog.getOpenFileName(self, "Picture to engrave", str(Path.home()),
+                                                "Pictures (*.png *.jpg *.jpeg *.bmp *.gif)")
+        if not fn:
+            return
+        img = QImage(str(fn))
+        if img.isNull():
+            self.show_notes(f"{Path(fn).name} could not be read as a picture.", warn=True)
+            return
+        if max(img.width(), img.height()) > 1600:
+            img = img.scaled(1600, 1600, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        g = img.convertToFormat(QImage.Format_Grayscale8)
+        arr = np.frombuffer(g.constBits(), dtype=np.uint8).reshape(
+            g.height(), g.bytesPerLine())[:, :g.width()].copy()
+        if img.hasAlphaChannel():                 # transparent counts as white (not burned)
+            a = img.convertToFormat(QImage.Format_Alpha8)
+            alpha = np.frombuffer(a.constBits(), dtype=np.uint8).reshape(
+                a.height(), a.bytesPerLine())[:, :a.width()]
+            arr = np.where(alpha < 128, 255, arr).astype(np.uint8)
+        w0 = 50.0
+        h0 = w0 * arr.shape[0] / max(1, arr.shape[1])
+        got = co2_dialogs.ask_image(self, w0, h0)
+        if got is None:
+            return
+        w = got["w"]
+        h = w * arr.shape[0] / max(1, arr.shape[1])
+        part = Part(Path(fn).stem, {GUIDE: [shapes.rect(w, h)]}, mode="colour", tag="image",
+                    image={"gray": arr, "w": w, "h": h, "threshold": got["threshold"],
+                           "dither": got["dither"], "invert": got["invert"]})
+        self.add_parts([part])
+
+    def add_test_grid(self):
+        from gerber2rml.engine.gcc_spirit import testgrid
+        got = co2_dialogs.ask_test_grid(self, ["cut", "score"])
+        if got is None:
+            return
+        lab = (lambda text, h: text_part(text, h)) if got["labels"] else None
+        try:
+            parts = testgrid.grid_parts(got["op"], got["power"], got["speed"], got["size"],
+                                        label_part=lab)
+        except ValueError as e:
+            self.show_notes(str(e), warn=True)
+            return
+        self.add_group(parts)
+        self.show_notes(f"Test grid: {sum(1 for p in parts if p.pens)} squares, power down "
+                        "the rows, speed across, each square with its own setting. Cut it on a "
+                        "scrap, then put the best one in the material's settings.")
+
+    def grid_copy(self):
+        sel = self.selected()
+        if not sel:
+            self.show_notes("Select the parts to copy first.", warn=True)
+            return
+        got = co2_dialogs.ask_grid(self)
+        if got is None:
+            return
+        cols, rows, gx, gy = got
+        x0 = min(it.part.x for it in sel)
+        y0 = min(it.part.y for it in sel)
+        w = max(it.part.x + it.part.size()[0] for it in sel) - x0
+        h = max(it.part.y + it.part.size()[1] for it in sel) - y0
+        if x0 + cols * w + (cols - 1) * gx > BED_W + 1e-6 or \
+                y0 + rows * h + (rows - 1) * gy > BED_H + 1e-6:
+            self.show_notes("That many copies do not fit on the bed from here: fewer, "
+                            "or move the parts up and left first.", warn=True)
+            return
+        self.remember()
+        for r in range(rows):
+            for c in range(cols):
+                if r == 0 and c == 0:
+                    continue
+                for it in sel:
+                    q = it.part.copy()
+                    q.tag = ""
+                    q.x += c * (w + gx)
+                    q.y += r * (h + gy)
+                    self._add_item(q)
+        self.check()
+        self.show_notes(f"{cols * rows - 1} copies added.")
+
+    def _bed_rings(self, it) -> list:
+        """The closed outlines of a part as they lie on the bed."""
+        return [pl for op, pls in it.part.placed().items() if op != GUIDE
+                for pl in pls if shapes.is_closed(pl)]
+
+    def offset_part(self):
+        sel = self.selected()
+        if len(sel) != 1:
+            self.show_notes("Select one part to draw an outline around.", warn=True)
+            return
+        d = co2_dialogs.ask_number(self, "Outline around", "Distance (minus: inside)", 3.0,
+                                   -100, 100)
+        if d is None or d == 0:
+            return
+        it = sel[0]
+        pls = [pl for op, ps in it.part.placed().items() if op != GUIDE for pl in ps]
+        rings = shapes.offset(pls, d)
+        self._add_bed_rings(rings, f"{it.part.name} {'+' if d > 0 else ''}{d:g} mm")
+
+    def _add_bed_rings(self, rings, name):
+        """A new part from rings in bed coordinates, exactly where they lie."""
+        if not rings:
+            self.show_notes("Nothing left: the result is empty.", warn=True)
+            return
+        xs = [p[0] for r in rings for p in r]
+        ys = [p[1] for r in rings for p in r]
+        x0, y0 = min(xs), min(ys)
+        part = Part(name, {shapes.CUT: [[(x - x0, y - y0) for x, y in r] for r in rings]},
+                    mode="cut")
+        part.x, part.y = max(0.0, x0), max(0.0, y0)
+        self.remember()
+        self._placing = True
+        try:
+            self._add_item(part)
+        finally:
+            self._placing = False
+        self.scene.clearSelection()
+        self.items[-1].setSelected(True)
+        self.check()
+
+    def combine(self, how: str):
+        """Union / difference / intersection of the selected parts' closed
+        outlines: one new part, the originals go (one undo step)."""
+        sel = self.selected()
+        if len(sel) < 2:
+            self.show_notes("Select two or more closed shapes to combine.", warn=True)
+            return
+        first = getattr(self, "_first_selected", None)
+        if first in sel:                         # difference: the first one picked keeps
+            sel = [first] + [it for it in sel if it is not first]
+        groups = [self._bed_rings(it) for it in sel]
+        if any(not g for g in groups):
+            self.show_notes("Only closed shapes can be combined (open lines have no inside).",
+                            warn=True)
+            return
+        rings = shapes.boolean(groups, how)
+        if not rings:
+            self.show_notes("Nothing left: the shapes do not overlap.", warn=True)
+            return
+        self.remember()
+        for it in sel:
+            self.scene.removeItem(it)
+            self.items.remove(it)
+        word = {"union": "combined", "difference": "cut out", "intersection": "overlap"}[how]
+        xs = [p[0] for r in rings for p in r]
+        ys = [p[1] for r in rings for p in r]
+        x0, y0 = min(xs), min(ys)
+        part = Part(f"{sel[0].part.name} {word}",
+                    {shapes.CUT: [[(x - x0, y - y0) for x, y in r] for r in rings]}, mode="cut")
+        part.x, part.y = x0, y0
+        self._placing = True
+        try:
+            self._add_item(part)
+        finally:
+            self._placing = False
+        self.scene.clearSelection()
+        self.items[-1].setSelected(True)
+        self.check()
+
     def paste_sides(self, folder) -> list[str]:
         """Sides of ``folder`` with paste openings (read once per folder)."""
         from gerber2rml.engine.gcc_spirit.board import paste_sides
@@ -1799,6 +2083,8 @@ class Co2Page(QWidget):
             return                      # torn down
         sel = self.selected()
         one = len(sel) == 1
+        if len(sel) < 2:
+            self._first_selected = sel[0] if sel else None   # Subtract keeps this one
         self.part_sec.setVisible(one)
         self.multi_sec.setVisible(len(sel) > 1)
         self.sheet_sec.setVisible(not sel)
