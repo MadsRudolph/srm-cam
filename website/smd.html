@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Fine pitch &amp; paste stencil — SRM-CAM guide</title>
-<meta name="description" content="How fine the laser, the ball mill and the flat mill go, which fine-pitch parts each allows, and the solder paste stencil cut on the xTool F1 Ultra straight from SRM-CAM, in zones with rests, or in mylar on the GCC Spirit CO2 laser.">
+<meta name="description" content="How fine the laser, the ball mill and the flat mill go, which fine-pitch parts each allows, and the solder paste stencil cut in mylar on the GCC Spirit CO2 laser straight from SRM-CAM, or in steel foil on the xTool F1 Ultra.">
 <link rel="icon" type="image/png" href="img/srm-cam-256.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -84,7 +84,7 @@
 <main>
 <div class="content">
 <h1>Fine pitch &amp; paste stencil</h1>
-<p class="lead">How fine each method goes, which parts that allows, and the solder paste stencil, cut straight from SRM-CAM: in steel on the <strong>xTool F1 Ultra</strong>, or in mylar on the <strong>GCC Spirit</strong> CO2 laser.</p>
+<p class="lead">How fine each method goes, which parts that allows, and the solder paste stencil, cut straight from SRM-CAM in mylar on the <strong>GCC Spirit</strong> CO2 laser (or in steel foil on the <strong>xTool F1 Ultra</strong>).</p>
 
 <h2 id="methods">How fine each method goes</h2>
 <div class="tbl-wrap"><table>
@@ -112,10 +112,48 @@
 <div class="note"><span class="t">How far this has been proven</span>
 <p>The ball mill's channel, gaps and traces are measured. Pad sizes on the 0.44&nbsp;mm profile looked right under the microscope but were not measured, and no fine-pitch part has been soldered on one yet.</p></div>
 
-<h2 id="stencil">The paste stencil</h2>
-<p>SRM-CAM makes the stencil from the board's paste layer and cuts it on the F1 Ultra itself. It spreads the heat, which xTool Creative Space does not: thin steel warps when one spot gets 30 passes in a row, so the holes are cut in zones, a few passes at a time, with rests between.</p>
+<h2 id="stencil">The paste stencil: mylar on the CO2 laser</h2>
+<p>The paste stencil is cut in 7&nbsp;mil (0.18&nbsp;mm) <strong>mylar</strong> on DTU's <strong>GCC LaserPro Spirit</strong> CO2 laser. SRM-CAM drives the Spirit from its own <span class="ui">CO2</span> page (<kbd>Ctrl</kbd>+<kbd>4</kbd>, or <span class="ui">CO2</span> at the top), over USB: no Illustrator and no GCC printer driver in between. Load the board and its stencil is already on the page.</p>
+<div class="figs even">
+  <figure class="fig" style="margin:0"><img src="img/co2-stencil-wroom.jpg" alt="A sheet of mylar held to the light with 47 clean rectangular paste holes: two rows of 14 down the sides, 10 along the bottom and a 3 by 3 grid in the middle, the footprint of an ESP32-WROOM module" loading="lazy"><figcaption>An ESP32-WROOM stencil, cut on the Spirit from SRM-CAM: 47 paste holes, held to the light.</figcaption></figure>
+  <figure class="fig" style="margin:0"><img src="img/co2-stencil-test-sheet.jpg" alt="A larger mylar test stencil held to the light: chip-part pads, SOT, SOIC and TSSOP rows, a QFP and a QFN with its thermal pad, and rows of square, round and oblong holes getting smaller to the right" loading="lazy"><figcaption>A test sheet the same day: chip parts, SOIC, TSSOP, a QFP and a QFN, and rows of ever smaller holes.</figcaption></figure>
+</div>
+
 
 <h3 id="stencil-need">What you need</h3>
+<div class="tbl-wrap"><table>
+<tr><th>What</th><th>Which</th></tr>
+<tr><td>Laser</td><td>The GCC Spirit, plugged into the SRM-CAM PC by USB and switched on</td></tr>
+<tr><td>Sheet</td><td>7&nbsp;mil (0.18&nbsp;mm) mylar, with masking tape on the back</td></tr>
+<tr><td>Gerbers</td><td>The board's folder with its paste layer and Edge.Cuts: <strong>B.Paste</strong> on the usual board (parts on the copper face), <strong>F.Paste</strong> if the parts are on top. <span class="ui">Send to SRM-CAM</span> plots both.</td></tr>
+</table></div>
+
+<h3 id="stencil-make">Make it</h3>
+<ol class="steps">
+  <li><span class="st">Open the board</span><span class="ui">File ▸ Open</span> the KiCad Gerber folder, with its paste and Edge.Cuts layers. The stencil is B.Paste if the folder has it, mirrored like the copper, otherwise F.Paste.</li>
+  <li><span class="st">The CO2 page</span>Open the <span class="ui">CO2</span> page: the stencil is already on the bed, with the <strong>mylar-7mil</strong> material, <span class="ui">Cut free</span> and <span class="ui">Spread heat (thin film)</span> on. The note says how many paste holes it found and which side. Deleted it, or want a second one? <span class="ui">Board stencil</span> puts it back.</li>
+  <li><span class="st">Place it</span>Drag it on the bed, or type <span class="ui">X (from left)</span> and <span class="ui">Y (from back)</span>; keep it clear of the rulers. Several boards' stencils can share one sheet: <span class="ui">Arrange</span> packs them.</li>
+  <li><span class="st">Mylar in the laser</span>Masking tape on the back of the mylar makes the cut-out slugs come away with the tape. Without tape, <span class="ui">Burn out holes</span> fills each hole instead of cutting round it.</li>
+  <li><span class="st">Send to laser</span>Or <span class="ui">Save .gcc file…</span> to send it from another PC. <span class="ui">Frame (laser off)</span> first moves the head round each part at 0&nbsp;% power; turn on the red pointer to see where it lands.</li>
+</ol>
+<figure class="fig">
+  <img src="img/co2_stencil.png" alt="SRM-CAM's CO2 page: the Spirit's 740 by 460 mm bed with a 600 by 400 mm sheet, the WROOM stencil in its top-left corner; on the right the buttons Add files, Text, Board stencil, Board silk, the note 47 paste holes, bottom side (mirrored), the selected part 40 by 36 mm, the sheet size, and the material mylar-7mil with tested settings for Cut and Score" loading="lazy">
+  <figcaption>The CO2 page with the WROOM stencil placed, rendered from the app with no laser attached.</figcaption>
+</figure>
+<div class="tbl-wrap"><table>
+<tr><th colspan="2">mylar-7mil (tested on the lab's Spirit)</th></tr>
+<tr><td>Cut</td><td>45&nbsp;% power, 5&nbsp;% speed, 200&nbsp;ppi</td></tr>
+<tr><td>Kerf</td><td>0.2&nbsp;mm: each hole is drawn 0.1&nbsp;mm smaller a side, so it comes out pad-sized</td></tr>
+<tr><td>Heat</td><td>Each hole is followed by one far away, so the thin bridges between holes don't melt</td></tr>
+<tr><td>Outline</td><td>The board outline scored; a rectangle 5&nbsp;mm outside it cut last, so the stencil drops out of the sheet</td></tr>
+</table></div>
+<div class="warn"><span class="t">Fumes</span>
+<p>Keep the lid closed and the extraction on while it cuts, and stay by the laser. Never cut PVC or vinyl in it.</p></div>
+
+<h2 id="steel-stencil">Steel foil on the xTool F1 Ultra</h2>
+<p>Still there, for a stencil in steel that lasts many prints; for most boards the <a href="#stencil">mylar stencil</a> above is quicker. SRM-CAM makes the steel stencil from the board's paste layer and cuts it on the F1 Ultra itself. It spreads the heat, which xTool Creative Space does not: thin steel warps when one spot gets 30 passes in a row, so the holes are cut in zones, a few passes at a time, with rests between.</p>
+
+<h3 id="steel-need">What you need</h3>
 <div class="tbl-wrap"><table>
 <tr><th>What</th><th>Which</th></tr>
 <tr><td>Laser</td><td>The xTool F1 Ultra, plugged into the SRM-CAM PC by USB</td></tr>
@@ -123,7 +161,7 @@
 <tr><td>Gerbers</td><td>The paste layer of the side the parts go on: <strong>B.Paste</strong> on the usual board (parts on the copper face), <strong>F.Paste</strong> if the parts are on top. <span class="ui">Send to SRM-CAM</span> plots both.</td></tr>
 </table></div>
 
-<h3 id="stencil-make">Make it</h3>
+<h3 id="steel-make">Make it</h3>
 <ol class="steps">
   <li><span class="st">Paste stencil on the rail</span>The <span class="ui">Paste stencil</span> <span class="tag laser">LASER</span> row opens the laser page on the Stencil job. Each hole is drawn smaller by half the laser's kerf (0.08&nbsp;mm, measured on the lab's laser), 0.04&nbsp;mm a side, so it comes out pad-sized. B.Paste is mirrored, like the copper.</li>
   <li><span class="st">Read the warnings</span>A hole too small for the paste to leave it cleanly (area ratio under 0.66) is kept, and named.</li>
@@ -153,33 +191,6 @@
 <p>In Pro, <span class="ui">Learn from this cut</span> in the <span class="ui">Camera</span> section measures the camera's error from a stencil that has not moved since it was cut. After a cut, the page suggests it when the holes in the photo are more than 0.3&nbsp;mm from where they were cut.</p>
 <div class="warn"><span class="t">Fumes</span>
 <p>Keep the lid closed while it runs, and the fumes vented outdoors.</p></div>
-
-<h2 id="co2-stencil">Mylar stencil on the CO2 laser</h2>
-<p>DTU's <strong>GCC LaserPro Spirit</strong> CO2 laser cuts the stencil in 7&nbsp;mil (0.18&nbsp;mm) mylar instead of steel. SRM-CAM drives it from its own <span class="ui">CO2</span> page (<kbd>Ctrl</kbd>+<kbd>4</kbd>, or <span class="ui">CO2</span> at the top), over USB, with no GCC printer driver in between.</p>
-<div class="figs even">
-  <figure class="fig" style="margin:0"><img src="img/co2-stencil-wroom.jpg" alt="A sheet of mylar held to the light with 47 clean rectangular paste holes: two rows of 14 down the sides, 10 along the bottom and a 3 by 3 grid in the middle, the footprint of an ESP32-WROOM module" loading="lazy"><figcaption>An ESP32-WROOM stencil, cut on the Spirit from SRM-CAM: 47 paste holes, held to the light.</figcaption></figure>
-  <figure class="fig" style="margin:0"><img src="img/co2-stencil-test-sheet.jpg" alt="A larger mylar test stencil held to the light: chip-part pads, SOT, SOIC and TSSOP rows, a QFP and a QFN with its thermal pad, and rows of square, round and oblong holes getting smaller to the right" loading="lazy"><figcaption>A test sheet the same day: chip parts, SOIC, TSSOP, a QFP and a QFN, and rows of ever smaller holes.</figcaption></figure>
-</div>
-
-<h3 id="co2-stencil-make">Make it</h3>
-<ol class="steps">
-  <li><span class="st">Open the board</span><span class="ui">File ▸ Open</span> the KiCad Gerber folder, with its paste and Edge.Cuts layers. The stencil is B.Paste if the folder has it, mirrored like the copper, otherwise F.Paste.</li>
-  <li><span class="st">Board stencil</span>On the <span class="ui">CO2</span> page, <span class="ui">Board stencil</span> puts the stencil on the bed and picks the <strong>mylar-7mil</strong> material, with <span class="ui">Cut free</span> and <span class="ui">Spread heat (thin film)</span> on. The note under the buttons says how many paste holes it found and which side.</li>
-  <li><span class="st">Place it</span>Drag it on the bed, or type <span class="ui">X (from left)</span> and <span class="ui">Y (from back)</span>; keep it clear of the rulers. Several boards' stencils can share one sheet: <span class="ui">Arrange</span> packs them.</li>
-  <li><span class="st">Mylar in the laser</span>Masking tape on the back of the mylar makes the cut-out slugs come away with the tape. Without tape, <span class="ui">Burn out holes</span> fills each hole instead of cutting round it.</li>
-  <li><span class="st">Send to laser</span>Or <span class="ui">Save .gcc file…</span> to send it from another PC. <span class="ui">Frame (laser off)</span> first moves the head round each part at 0&nbsp;% power; turn on the red pointer to see where it lands.</li>
-</ol>
-<figure class="fig">
-  <img src="img/co2_stencil.png" alt="SRM-CAM's CO2 page: the Spirit's 740 by 460 mm bed with a 600 by 400 mm sheet, the WROOM stencil in its top-left corner; on the right the buttons Add files, Text, Board stencil, Board silk, the note 47 paste holes, bottom side (mirrored), the selected part 40 by 36 mm, the sheet size, and the material mylar-7mil with tested settings for Cut and Score" loading="lazy">
-  <figcaption>The CO2 page with the WROOM stencil placed, rendered from the app with no laser attached.</figcaption>
-</figure>
-<div class="tbl-wrap"><table>
-<tr><th colspan="2">mylar-7mil (tested on the lab's Spirit)</th></tr>
-<tr><td>Cut</td><td>45&nbsp;% power, 5&nbsp;% speed, 200&nbsp;ppi</td></tr>
-<tr><td>Kerf</td><td>0.2&nbsp;mm: each hole is drawn 0.1&nbsp;mm smaller a side, so it comes out pad-sized</td></tr>
-<tr><td>Heat</td><td>Each hole is followed by one far away, so the thin bridges between holes don't melt</td></tr>
-<tr><td>Outline</td><td>The board outline scored; a rectangle 5&nbsp;mm outside it cut last, so the stencil drops out of the sheet</td></tr>
-</table></div>
 
 <h2 id="laser">The copper, mask and silkscreen</h2>
 <p>The other laser rows open the same page on their job: <a href="laser.html">Etch the traces</a> on a laser board, <a href="solder-mask.html">Solder mask</a> and <a href="silkscreen.html">Silkscreen</a>. Each is lined up on the board's drilled holes. The whole order, from KiCad to a finished board, is on <a href="make-a-board.html">Make a board</a>.</p>
