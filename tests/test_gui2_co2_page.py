@@ -966,3 +966,32 @@ def test_dragging_snaps_to_other_parts_and_shows_guides(app):
     p.end_drag()
     assert p.guides.path().isEmpty()
     p.close()
+
+
+def test_layout_file_round_trip(app, tmp_path):
+    p = page(app)
+    p.add_drawn({"kind": "rounded", "w": 30, "h": 20, "r": 4}, (100, 100))
+    p.add_text("Hi", 6)
+    p.kerf.setValue(0.33)
+    fn = p.save_layout(str(tmp_path / "x.co2.json"))
+    p.close()
+    q = page(app)
+    assert q.open_layout(fn)
+    assert len(q.items) == 2 and q.items[0].part.params["r"] == 4
+    assert abs(q.kerf.value() - 0.33) < 1e-9
+    q.do_undo()                                        # opening is one step
+    assert q.items == []
+    q.close()
+
+
+def test_autosave_is_offered_back(app):
+    p = page(app)
+    p.add_drawn({"kind": "rect", "w": 10, "h": 10}, (100, 100))
+    p.autosave()
+    p.close()
+    q = page(app)
+    assert q.restore_btn.isVisibleTo(q) and "1 parts" in q.restore_btn.text()
+    q.restore_session()
+    assert [it.part.params["kind"] for it in q.items] == ["rect"]
+    assert not q.restore_btn.isVisibleTo(q)
+    q.close()

@@ -73,6 +73,7 @@ OP_COLOUR = {"cut": QColor(theme.DANGER), "score": QColor(theme.LIVE),
 MODES = ["cut", "score", "colour", ENGRAVE]     # the Lines box, in its order
 SETTINGS = ("SRM-CAM", "co2-laser")
 HEAD_POLL_MS = 250
+AUTOSAVE_MS = 1500
 SNAP_PX = 6           # how close (screen pixels) a dragged part comes before it snaps
 PANEL_W = 380          # the right-hand panel
 LABEL_W = 64           # its field labels, one width so the fields line up
@@ -427,6 +428,13 @@ class Co2Page(QWidget):
             lambda z: self.zoom_label.setText(f"{z / self.view.fit_zoom() * 100:.0f} %"))
         self._build_shortcuts()
 
+        self.autosave_timer = QTimer(self)
+        self.autosave_timer.setSingleShot(True)
+        self.autosave_timer.timeout.connect(self.autosave)
+        self._recover = self.read_autosave()
+        self.restore_btn.setVisible(bool(self._recover))
+        if self._recover:
+            self.restore_btn.setText(f"Restore last session ({len(self._recover[0])} parts)")
         install_undo(self, self.do_undo, self.do_redo)
         self._sync_undo_buttons()
 
@@ -535,6 +543,24 @@ class Co2Page(QWidget):
         row1.addWidget(self.undo_btn)
         row1.addWidget(self.redo_btn)
         row1.addStretch(1)
+        self.restore_btn = self._tool_button("Restore last session", "Put back the parts that "
+                                             "were on the bed when SRM-CAM last closed",
+                                             self.restore_session)
+        self.restore_btn.setVisible(False)
+        row1.addWidget(self.restore_btn)
+        lm = QMenu(self)
+        for text, sc, fn in (("Open layout…", "Ctrl+Shift+O", self.open_layout),
+                             ("Save layout…", "Ctrl+S", self.save_layout),
+                             ("Clear the bed", "", self.clear_bed)):
+            a = lm.addAction(text)
+            if sc:
+                a.setShortcut(QKeySequence(sc))
+            a.triggered.connect(lambda _=False, fn=fn: fn())
+        self.layout_btn = self._tool_button(
+            "Layout", "Save the whole bed (parts, places, settings) as a file, or open one "
+            "(Ctrl+S, Ctrl+Shift+O). The bed is also kept as you go and offered back after a "
+            "restart.", menu=lm)
+        row1.addWidget(self.layout_btn)
         v.addLayout(row1)
 
         row2 = QHBoxLayout()
@@ -984,7 +1010,8 @@ class Co2Page(QWidget):
                         ("F", self.view.fit), ("Shift+H", lambda: self.mirror("h")),
                         ("Shift+V", lambda: self.mirror("v")), ("T", lambda: self.add_text()),
                         ("Ctrl+D", self.duplicate), ("Ctrl+O", self.open_files),
-                        ("Ctrl+A", self.select_all)):
+                        ("Ctrl+A", self.select_all), ("Ctrl+S", self.save_layout),
+                        ("Ctrl+Shift+O", self.open_layout)):
             self._shortcut(key, fn)
 
     def part_menu(self, item, pos):
@@ -1819,6 +1846,126 @@ class Co2Page(QWidget):
         self.on_selection()
         self.check()
 
+    # ---------- layout files ----------
+    def layout_settings(self) -> dict:
+        s = self.settings()
+        return {"material": self.material.currentText(),
+                "sheet": [self.sheet_w.value(), self.sheet_h.value()], "gap": self.gap.value(),
+                "snap": self.snap.currentIndex(), "passes": self.passes.value(),
+                "kerf": self.kerf.value(), "free": self.free.isChecked(),
+                "free_mm": self.free_mm.value(), "burn": self.burn.isChecked(),
+                "spread": self.spread.isChecked(), "air": self.air.isChecked(),
+                "autofocus": self.autofocus.isChecked(),
+                "pens": {op: [v.power, v.speed, v.ppi] for op, v in s.items()}}
+
+    def apply_layout_settings(self, st: dict):
+        if st.get("material") in self.mats:
+            self.material.setCurrentText(st["material"])
+        self._syncing = True
+        try:
+            if "sheet" in st:
+                self.sheet_w.setValue(st["sheet"][0])
+                self.sheet_h.setValue(st["sheet"][1])
+            for key, w in (("gap", self.gap), ("passes", self.passes), ("kerf", self.kerf),
+                           ("free_mm", self.free_mm)):
+                if key in st:
+                    w.setValue(st[key])
+            if "snap" in st:
+                self.snap.setCurrentIndex(int(st["snap"]))
+            for key, w in (("free", self.free), ("burn", self.burn), ("spread", self.spread),
+                           ("air", self.air), ("autofocus", self.autofocus)):
+                if key in st:
+                    w.setChecked(bool(st[key]))
+            for op, vals in (st.get("pens") or {}).items():
+                if op in self.spins:
+                    for w, v in zip(self.spins[op], vals):
+                        w.setValue(v)
+        finally:
+            self._syncing = False
+
+    def set_parts(self, parts, settings=None):
+        """The bed holds exactly ``parts`` (one undo step)."""
+        self.remember()
+        self.set_tool(None)
+        for it in self.items:
+            self.scene.removeItem(it)
+        self.items = []
+        for p in parts:
+            self._add_item(p)
+        if settings:
+            self.apply_layout_settings(settings)
+        self.on_selection()
+        self.check()
+
+    def save_layout(self, fn=None):
+        from gerber2rml.engine.gcc_spirit import project
+        if fn is None:
+            fn, _ = QFileDialog.getSaveFileName(self, "Save layout",
+                                                str(Path.home() / f"layout{project.SUFFIX}"),
+                                                f"CO2 layout (*{project.SUFFIX} *.json)")
+        if not fn:
+            return None
+        Path(fn).write_text(project.dumps([it.part for it in self.items],
+                                          self.layout_settings()))
+        self.show_notes(f"Layout saved: {fn}")
+        return fn
+
+    def open_layout(self, fn=None):
+        from gerber2rml.engine.gcc_spirit import project
+        if fn is None:
+            fn, _ = QFileDialog.getOpenFileName(self, "Open layout", str(Path.home()),
+                                                f"CO2 layout (*{project.SUFFIX} *.json)")
+        if not fn:
+            return False
+        try:
+            parts, st = project.loads(Path(fn).read_text())
+        except (OSError, ValueError) as e:
+            dialogs.report_error(self, "The layout could not be opened", e,
+                                 "Pick a .co2.json file saved from this page.")
+            return False
+        self.set_parts(parts, st)
+        self.show_notes(f"Opened {Path(fn).name}: {len(parts)} part(s).")
+        return True
+
+    def clear_bed(self):
+        if self.items:
+            self.set_parts([])
+
+    @staticmethod
+    def autosave_path() -> Path:
+        from gerber2rml.gui2 import workspace
+        return workspace.workspace_root() / "sessions" / "co2-autosave.co2.json"
+
+    def autosave(self):
+        from gerber2rml.engine.gcc_spirit import project
+        try:
+            path = self.autosave_path()
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(project.dumps([it.part for it in self.items],
+                                         self.layout_settings()))
+            tmp.replace(path)
+        except (OSError, RuntimeError):
+            pass                            # keeping a copy must never get in the way
+
+    def read_autosave(self):
+        """(parts, settings) left from last time, or None."""
+        from gerber2rml.engine.gcc_spirit import project
+        try:
+            parts, st = project.loads(self.autosave_path().read_text())
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        return (parts, st) if parts else None
+
+    def restore_session(self):
+        if not self._recover:
+            return
+        parts, st = self._recover
+        self._recover = None
+        self.restore_btn.setVisible(False)
+        self.set_parts(parts, st)
+        self.show_notes(f"Restored {len(parts)} part(s) from last time. Ctrl+Z puts the bed "
+                        "back as it was.")
+
     # ---------- undo ----------
     def snapshot(self) -> tuple:
         """The parts as they are: copies sharing the drawings."""
@@ -1854,6 +2001,8 @@ class Co2Page(QWidget):
             self.restore(snap)
 
     def _sync_undo_buttons(self):
+        if hasattr(self, "autosave_timer") and shiboken_valid(self.autosave_timer):
+            self.autosave_timer.start(AUTOSAVE_MS)     # every change is kept, a moment later
         if hasattr(self, "undo_btn") and shiboken_valid(self.undo_btn):
             self.undo_btn.setEnabled(self.undo.can_undo())
             self.redo_btn.setEnabled(self.undo.can_redo())
